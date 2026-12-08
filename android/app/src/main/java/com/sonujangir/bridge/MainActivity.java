@@ -31,14 +31,16 @@ public class MainActivity extends AppCompatActivity
         implements BridgeClient.BridgeEventListener, BridgeService.ServiceCallback {
 
     private WebView webView;
-    private BridgeClient bridgeClient;
+    private boolean pageLoaded = false;
+    private ApprovalItem queuedIntentApproval = null;
+    private boolean queuedSentryOpen = false;
     private String currentHost = "gintama-remote-desktop.onrender.com";
 
     private BridgeClient getActiveClient() {
-        if (BridgeService.getInstance() != null && BridgeService.getInstance().getBridgeClient() != null) {
+        if (BridgeService.getInstance() != null) {
             return BridgeService.getInstance().getBridgeClient();
         }
-        return bridgeClient;
+        return null;
     }
 
     @SuppressLint("SetJavaScriptEnabled")
@@ -52,14 +54,12 @@ public class MainActivity extends AppCompatActivity
         SharedPreferences prefs = getSharedPreferences("bridge_prefs", MODE_PRIVATE);
         currentHost = prefs.getString("relay_host", "gintama-remote-desktop.onrender.com");
 
-        // Initialize fallback BridgeClient immediately
-        bridgeClient = new BridgeClient(this);
-        bridgeClient.setRelayHost(currentHost);
-        ApprovalActionReceiver.bridgeClientInstance = bridgeClient;
+        // Register pending callback BEFORE starting BridgeService so no events are missed and no duplicate WS opens
+        BridgeService.setPendingCallback(this);
 
         setupWebView();
 
-        // Start 24/7 Persistent Background Service safely
+        // Start 24/7 Persistent Background Service (sole WebSocket owner)
         try {
             Intent serviceIntent = new Intent(this, BridgeService.class);
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -74,9 +74,6 @@ public class MainActivity extends AppCompatActivity
         if (BridgeService.getInstance() != null) {
             BridgeService.getInstance().setActivityCallback(this);
             BridgeService.getInstance().setActivityVisible(true);
-            this.bridgeClient = BridgeService.getInstance().getBridgeClient();
-        } else {
-            bridgeClient.connect();
         }
 
         handleNotificationIntent(getIntent());
@@ -88,10 +85,13 @@ public class MainActivity extends AppCompatActivity
         if (BridgeService.getInstance() != null) {
             BridgeService.getInstance().setActivityCallback(this);
             BridgeService.getInstance().setActivityVisible(true);
-            this.bridgeClient = BridgeService.getInstance().getBridgeClient();
-            if (bridgeClient != null) {
-                onConnectionStateChanged(bridgeClient.isConnected());
+            BridgeClient client = getActiveClient();
+            if (client != null) {
+                client.reconnectIfNeeded();
+                onConnectionStateChanged(client.isConnected(), client.isDesktopConnected());
             }
+        } else {
+            BridgeService.setPendingCallback(this);
         }
     }
 
@@ -104,7 +104,19 @@ public class MainActivity extends AppCompatActivity
     }
 
     @Override
-    protected void onNewIntent(android.content.Intent intent) {
+    protected void onDestroy() {
+        if (BridgeService.getInstance() != null) {
+            BridgeService.getInstance().clearActivityCallback(this);
+        }
+        if (webView != null) {
+            webView.destroy();
+            webView = null;
+        }
+        super.onDestroy();
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
         handleNotificationIntent(intent);
@@ -124,10 +136,16 @@ public class MainActivity extends AppCompatActivity
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
+                pageLoaded = true;
                 BridgeClient client = getActiveClient();
-                boolean connected = (client != null && client.isConnected());
-                Log.d("MainActivity", "onPageFinished: pushing isConnected=" + connected);
-                webView.evaluateJavascript("if(window.onConnectionState) window.onConnectionState(" + connected + ");", null);
+                boolean relayConn = (client != null && client.isConnected());
+                boolean desktopConn = (client != null && client.isDesktopConnected());
+                Log.d("MainActivity", "onPageFinished: relay=" + relayConn + ", desktop=" + desktopConn);
+                webView.evaluateJavascript(
+                        "if(window.onConnectionState) window.onConnectionState(" + relayConn + ", " + desktopConn + ");",
+                        null
+                );
+                flushQueuedUiEvents();
             }
         });
         webView.setWebChromeClient(new WebChromeClient());
@@ -137,66 +155,116 @@ public class MainActivity extends AppCompatActivity
     }
 
     private void requestNotificationPermission() {
-        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(
-                    android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 101);
             }
         }
     }
 
-    private void handleNotificationIntent(android.content.Intent intent) {
-        if (intent != null && intent.hasExtra("open_rid")) {
+    private void handleNotificationIntent(Intent intent) {
+        if (intent == null) return;
+
+        if (intent.hasExtra("open_rid")) {
             String rid = intent.getStringExtra("open_rid");
             String tool = intent.getStringExtra("tool");
             String command = intent.getStringExtra("command");
             String cwd = intent.getStringExtra("cwd");
-
             ApprovalItem item = new ApprovalItem(rid, tool, command, cwd, "", "", 120000);
-            onApprovalRequest(item);
+            queuedIntentApproval = item;
+            if (pageLoaded) {
+                flushQueuedUiEvents();
+            }
+        }
+
+        if (intent.getBooleanExtra("sentry_alert", false)) {
+            queuedSentryOpen = true;
+            if (pageLoaded) {
+                flushQueuedUiEvents();
+            }
         }
     }
 
+    private void flushQueuedUiEvents() {
+        if (!pageLoaded || webView == null) return;
+
+        ApprovalItem itemToDeliver = queuedIntentApproval;
+        queuedIntentApproval = null;
+        if (itemToDeliver == null && BridgeService.getInstance() != null) {
+            itemToDeliver = BridgeService.getInstance().consumePendingApproval();
+        }
+        if (itemToDeliver != null) {
+            deliverApprovalToWebView(itemToDeliver);
+        }
+
+        JSONObject sentryAlert = null;
+        if (BridgeService.getInstance() != null) {
+            sentryAlert = BridgeService.getInstance().consumePendingSentryAlert();
+        }
+        if (sentryAlert != null) {
+            queuedSentryOpen = false;
+            deliverSentryAlertToWebView(sentryAlert);
+        } else if (queuedSentryOpen) {
+            queuedSentryOpen = false;
+        }
+    }
+
+    private void deliverApprovalToWebView(ApprovalItem item) {
+        runOnUiThread(() -> {
+            try {
+                if (webView == null) return;
+                JSONObject json = new JSONObject();
+                json.put("rid", item.rid);
+                json.put("tool", item.tool);
+                json.put("command", item.command);
+                json.put("cwd", item.cwd);
+                webView.evaluateJavascript(
+                        "if(window.onApprovalRequest) window.onApprovalRequest(" + json.toString() + ");",
+                        null
+                );
+            } catch (Exception ignored) {}
+        });
+    }
+
+    private void deliverSentryAlertToWebView(JSONObject alertData) {
+        runOnUiThread(() -> {
+            if (webView != null && alertData != null) {
+                webView.evaluateJavascript(
+                        "if(window.onSentryAlert) window.onSentryAlert(" + alertData.toString() + ");",
+                        null
+                );
+            }
+        });
+    }
+
     // ==========================================
-    // BridgeClient Callbacks
+    // BridgeClient Callbacks (Forwarded from BridgeService)
     // ==========================================
     @Override
-    public void onConnectionStateChanged(boolean isConnected) {
+    public void onConnectionStateChanged(boolean isRelayConnected, boolean isDesktopConnected) {
         runOnUiThread(() -> {
-            if (webView != null) {
+            if (webView != null && pageLoaded) {
                 webView.evaluateJavascript(
-                        "if(window.onConnectionState) window.onConnectionState(" + isConnected + ");", null);
+                        "if(window.onConnectionState) window.onConnectionState(" + isRelayConnected + ", " + isDesktopConnected + ");",
+                        null
+                );
             }
         });
     }
 
     @Override
     public void onApprovalRequest(ApprovalItem item) {
-        runOnUiThread(() -> {
-            try {
-                JSONObject json = new JSONObject();
-                json.put("rid", item.rid);
-                json.put("tool", item.tool);
-                json.put("command", item.command);
-                json.put("cwd", item.cwd);
-
-                if (webView != null) {
-                    webView.evaluateJavascript(
-                            "if(window.onApprovalRequest) window.onApprovalRequest(" + json.toString() + ");", null);
-                }
-            } catch (Exception ignored) {
-            }
-        });
-
-        // Trigger native vibration & priority banner
-        NotificationHelper.showApprovalNotification(this, item);
+        if (pageLoaded) {
+            deliverApprovalToWebView(item);
+        } else {
+            queuedIntentApproval = item;
+        }
     }
 
     @Override
     public void onApprovalExpired(String rid) {
-        runOnUiThread(() -> {
-            NotificationHelper.cancelNotification(this, rid);
-        });
+        runOnUiThread(() -> NotificationHelper.cancelNotification(this, rid));
     }
 
     @Override
@@ -212,25 +280,23 @@ public class MainActivity extends AppCompatActivity
                     array.put(obj);
                 }
                 if (webView != null) {
-                    webView.evaluateJavascript("if(window.onAppsList) window.onAppsList(" + array.toString() + ");",
-                            null);
+                    webView.evaluateJavascript("if(window.onAppsList) window.onAppsList(" + array.toString() + ");", null);
                 }
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         });
     }
 
     @Override
-    public void onSystemStatsReceived(String statsText) {
-        // Stats text
-    }
+    public void onSystemStatsReceived(String statsText) {}
 
     @Override
     public void onSystemStatsData(JSONObject statsJson) {
         runOnUiThread(() -> {
             if (webView != null) {
                 webView.evaluateJavascript(
-                        "if(window.onSystemStats) window.onSystemStats(" + statsJson.toString() + ");", null);
+                        "if(window.onSystemStats) window.onSystemStats(" + statsJson.toString() + ");",
+                        null
+                );
             }
         });
     }
@@ -241,15 +307,16 @@ public class MainActivity extends AppCompatActivity
         runOnUiThread(() -> {
             if (webView != null) {
                 webView.evaluateJavascript(
-                        "if(window.onScreenshot) window.onScreenshot('data:image/jpeg;base64," + base64 + "');", null);
+                        "if(window.onScreenshot) window.onScreenshot(" + JSONObject.quote("data:image/jpeg;base64," + base64) + ");",
+                        null
+                );
             }
         });
     }
 
     @Override
     public void onClipboardReceived(String text) {
-        if (text == null || text.isEmpty())
-            return;
+        if (text == null || text.isEmpty()) return;
         runOnUiThread(() -> {
             try {
                 ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -262,10 +329,11 @@ public class MainActivity extends AppCompatActivity
 
                 if (webView != null) {
                     webView.evaluateJavascript(
-                            "if(window.onClipboardSync) window.onClipboardSync(" + JSONObject.quote(text) + ");", null);
+                            "if(window.onClipboardSync) window.onClipboardSync(" + JSONObject.quote(text) + ");",
+                            null
+                    );
                 }
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         });
     }
 
@@ -275,11 +343,25 @@ public class MainActivity extends AppCompatActivity
     }
 
     @Override
+    public void onActionError(String errorMessage) {
+        runOnUiThread(() -> {
+            if (webView != null) {
+                webView.evaluateJavascript(
+                        "if(window.onActionError) window.onActionError(" + JSONObject.quote(errorMessage) + ");",
+                        null
+                );
+            }
+        });
+    }
+
+    @Override
     public void onFileTransferComplete(String filename, boolean success, String message) {
         runOnUiThread(() -> {
-            Toast.makeText(this, "✅ " + message, Toast.LENGTH_SHORT).show();
             if (webView != null) {
-                webView.evaluateJavascript("if(window.onFileTransferComplete) window.onFileTransferComplete('" + filename + "', true, " + JSONObject.quote(message) + ");", null);
+                webView.evaluateJavascript(
+                        "if(window.onFileTransferComplete) window.onFileTransferComplete(" + JSONObject.quote(filename) + ", " + success + ", " + JSONObject.quote(message) + ");",
+                        null
+                );
             }
         });
     }
@@ -296,20 +378,17 @@ public class MainActivity extends AppCompatActivity
     @Override
     public void onFileDownloadedFromPc(String filename, byte[] fileBytes) {
         runOnUiThread(() -> {
-            Toast.makeText(this, "📥 Downloaded " + filename + " to phone Downloads!", Toast.LENGTH_LONG).show();
             if (webView != null) {
-                webView.evaluateJavascript("if(window.onFileDownloaded) window.onFileDownloaded('" + filename + "');", null);
+                webView.evaluateJavascript("if(window.onFileDownloaded) window.onFileDownloaded(" + JSONObject.quote(filename) + ");", null);
             }
         });
     }
 
     @Override
     public void onSentryAlert(JSONObject alertData) {
-        runOnUiThread(() -> {
-            if (webView != null) {
-                webView.evaluateJavascript("if(window.onSentryAlert) window.onSentryAlert(" + alertData.toString() + ");", null);
-            }
-        });
+        if (pageLoaded) {
+            deliverSentryAlertToWebView(alertData);
+        }
     }
 
     @Override
@@ -317,7 +396,10 @@ public class MainActivity extends AppCompatActivity
         String base64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP);
         runOnUiThread(() -> {
             if (webView != null) {
-                webView.evaluateJavascript("if(window.onCamPeek) window.onCamPeek('data:image/jpeg;base64," + base64 + "');", null);
+                webView.evaluateJavascript(
+                        "if(window.onCamPeek) window.onCamPeek(" + JSONObject.quote("data:image/jpeg;base64," + base64) + ");",
+                        null
+                );
             }
         });
     }
@@ -327,7 +409,10 @@ public class MainActivity extends AppCompatActivity
         runOnUiThread(() -> {
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
             if (webView != null) {
-                webView.evaluateJavascript("if(window.onSentryState) window.onSentryState(" + armed + ", " + JSONObject.quote(message) + ");", null);
+                webView.evaluateJavascript(
+                        "if(window.onSentryState) window.onSentryState(" + armed + ", " + JSONObject.quote(message) + ");",
+                        null
+                );
             }
         });
     }
@@ -342,8 +427,18 @@ public class MainActivity extends AppCompatActivity
 
     private void sendFileUriToPc(android.net.Uri uri) {
         new Thread(() -> {
+            String filename = "file_" + System.currentTimeMillis();
             try {
-                String filename = "file_" + System.currentTimeMillis();
+                BridgeClient client = getActiveClient();
+                if (client == null || !client.isConnected()) {
+                    final String offlineName = filename;
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, "Relay offline — cannot upload file", Toast.LENGTH_LONG).show();
+                        onFileTransferComplete(offlineName, false, "Relay offline");
+                    });
+                    return;
+                }
+
                 android.database.Cursor cursor = getContentResolver().query(uri, null, null, null, null);
                 if (cursor != null) {
                     int nameIndex = cursor.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME);
@@ -358,33 +453,52 @@ public class MainActivity extends AppCompatActivity
                 java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[8192];
                 int read;
+                long totalRead = 0;
+                final long maxBytes = 25L * 1024L * 1024L;
+                boolean tooLarge = false;
                 while ((read = is.read(buf)) != -1) {
+                    totalRead += read;
+                    if (totalRead > maxBytes) {
+                        tooLarge = true;
+                        break;
+                    }
                     baos.write(buf, 0, read);
                 }
                 is.close();
 
-                byte[] fileBytes = baos.toByteArray();
-                if (fileBytes.length > 30 * 1024 * 1024) {
-                    runOnUiThread(() -> Toast.makeText(this, "File too large (> 30MB). Please select smaller file.", Toast.LENGTH_LONG).show());
+                if (tooLarge) {
+                    final String oversizedName = filename;
+                    runOnUiThread(() -> {
+                        Toast.makeText(this, "File exceeds 25MB direct relay limit.", Toast.LENGTH_LONG).show();
+                        onFileTransferComplete(oversizedName, false, "File exceeds 25MB limit");
+                    });
                     return;
                 }
 
+                byte[] fileBytes = baos.toByteArray();
                 String b64 = Base64.encodeToString(fileBytes, Base64.NO_WRAP);
                 String finalName = filename;
 
                 runOnUiThread(() -> {
                     Toast.makeText(this, "🚀 Sending " + finalName + " (" + (fileBytes.length / 1024) + " KB) to PC...", Toast.LENGTH_SHORT).show();
                     if (webView != null) {
-                        webView.evaluateJavascript("if(window.onFileTransferProgress) window.onFileTransferProgress('" + finalName + "', 50, 'Uploading to PC...');", null);
+                        webView.evaluateJavascript(
+                                "if(window.onFileTransferProgress) window.onFileTransferProgress(" + JSONObject.quote(finalName) + ", 50, 'Uploading to PC...');",
+                                null
+                        );
                     }
                 });
 
-                BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.sendFileToLaptop(finalName, b64);
+                boolean sent = client.sendFileToLaptop(finalName, b64);
+                if (!sent) {
+                    runOnUiThread(() -> onFileTransferComplete(finalName, false, "Failed to send over relay"));
                 }
             } catch (Exception e) {
-                runOnUiThread(() -> Toast.makeText(this, "Failed to send file: " + e.getMessage(), Toast.LENGTH_SHORT).show());
+                final String errName = filename;
+                runOnUiThread(() -> {
+                    Toast.makeText(this, "Failed to send file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                    onFileTransferComplete(errName, false, e.getMessage());
+                });
             }
         }).start();
     }
@@ -411,8 +525,7 @@ public class MainActivity extends AppCompatActivity
                     @Override
                     public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
                         super.onAuthenticationSucceeded(result);
-                        Toast.makeText(MainActivity.this, "Biometric Verified! Unlocking PC...", Toast.LENGTH_SHORT)
-                                .show();
+                        Toast.makeText(MainActivity.this, "Biometric Verified! Unlocking PC...", Toast.LENGTH_SHORT).show();
                         BridgeClient client = getActiveClient();
                         if (client != null) {
                             client.unlockLaptop(pin);
@@ -446,8 +559,12 @@ public class MainActivity extends AppCompatActivity
         @JavascriptInterface
         public void sendDecision(String rid, String decision) {
             runOnUiThread(() -> {
-                if (bridgeClient != null) {
-                    bridgeClient.sendDecision(rid, decision);
+                BridgeClient client = getActiveClient();
+                if (client != null) {
+                    client.sendDecision(rid, decision);
+                }
+                if (BridgeService.getInstance() != null) {
+                    BridgeService.getInstance().clearPendingApproval(rid);
                 }
                 NotificationHelper.cancelNotification(MainActivity.this, rid);
                 Toast.makeText(MainActivity.this, "Decision: " + decision.toUpperCase(), Toast.LENGTH_SHORT).show();
@@ -460,8 +577,8 @@ public class MainActivity extends AppCompatActivity
                 BridgeClient client = getActiveClient();
                 if (client != null) {
                     client.lockLaptop();
+                    Toast.makeText(MainActivity.this, "Lock signal sent to PC", Toast.LENGTH_SHORT).show();
                 }
-                Toast.makeText(MainActivity.this, "Lock signal sent to PC", Toast.LENGTH_SHORT).show();
             });
         }
 
@@ -469,9 +586,7 @@ public class MainActivity extends AppCompatActivity
         public void sleepDisplay() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.sleepDisplay();
-                }
+                if (client != null) client.sleepDisplay();
                 Toast.makeText(MainActivity.this, "Display sleep signal sent", Toast.LENGTH_SHORT).show();
             });
         }
@@ -480,9 +595,7 @@ public class MainActivity extends AppCompatActivity
         public void wakeDisplay() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.wakeDisplay();
-                }
+                if (client != null) client.wakeDisplay();
                 Toast.makeText(MainActivity.this, "Display wake signal sent", Toast.LENGTH_SHORT).show();
             });
         }
@@ -491,9 +604,7 @@ public class MainActivity extends AppCompatActivity
         public void toggleMute() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.toggleMute();
-                }
+                if (client != null) client.toggleMute();
                 Toast.makeText(MainActivity.this, "Mute toggle sent to PC", Toast.LENGTH_SHORT).show();
             });
         }
@@ -502,9 +613,7 @@ public class MainActivity extends AppCompatActivity
         public void adjustVolume(boolean isUp) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.adjustVolume(isUp);
-                }
+                if (client != null) client.adjustVolume(isUp);
             });
         }
 
@@ -512,9 +621,15 @@ public class MainActivity extends AppCompatActivity
         public void setVolume(int percent) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.setVolume(percent);
-                }
+                if (client != null) client.setVolume(percent);
+            });
+        }
+
+        @JavascriptInterface
+        public void fetchVolumeState() {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null) client.fetchVolumeState();
             });
         }
 
@@ -522,9 +637,7 @@ public class MainActivity extends AppCompatActivity
         public void captureScreenshot() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.captureScreenshot();
-                }
+                if (client != null) client.captureScreenshot();
             });
         }
 
@@ -532,9 +645,7 @@ public class MainActivity extends AppCompatActivity
         public void fetchRunningApps() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.fetchRunningApps();
-                }
+                if (client != null) client.fetchRunningApps();
             });
         }
 
@@ -542,9 +653,7 @@ public class MainActivity extends AppCompatActivity
         public void closeApp(int pid, boolean force) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.closeApp(pid, force);
-                }
+                if (client != null) client.closeApp(pid, force);
                 Toast.makeText(MainActivity.this, "Terminating PID " + pid, Toast.LENGTH_SHORT).show();
             });
         }
@@ -553,9 +662,7 @@ public class MainActivity extends AppCompatActivity
         public void fetchSystemStats() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.fetchSystemStats();
-                }
+                if (client != null) client.fetchSystemStats();
             });
         }
 
@@ -569,8 +676,7 @@ public class MainActivity extends AppCompatActivity
                         clipboard.setPrimaryClip(clip);
                         Toast.makeText(MainActivity.this, "Copied to clipboard!", Toast.LENGTH_SHORT).show();
                     }
-                } catch (Exception ignored) {
-                }
+                } catch (Exception ignored) {}
             });
         }
 
@@ -586,24 +692,19 @@ public class MainActivity extends AppCompatActivity
                         v.vibrate(Math.min(durationMs, 400));
                     }
                 }
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
         }
 
         @JavascriptInterface
         public void unlockWithBiometrics(String pin) {
-            runOnUiThread(() -> {
-                showBiometricPrompt(pin);
-            });
+            runOnUiThread(() -> showBiometricPrompt(pin));
         }
 
         @JavascriptInterface
         public void unlockLaptopDirect(String pin) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.unlockLaptop(pin);
-                }
+                if (client != null) client.unlockLaptop(pin);
                 Toast.makeText(MainActivity.this, "Unlock signal sent to PC", Toast.LENGTH_SHORT).show();
             });
         }
@@ -626,9 +727,7 @@ public class MainActivity extends AppCompatActivity
         public void sendClipboardToLaptop(String text) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.setLaptopClipboard(text);
-                }
+                if (client != null) client.setLaptopClipboard(text);
                 Toast.makeText(MainActivity.this, "Sent to PC Clipboard", Toast.LENGTH_SHORT).show();
             });
         }
@@ -637,9 +736,7 @@ public class MainActivity extends AppCompatActivity
         public void pasteToLaptop(String text) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.pasteToLaptop(text);
-                }
+                if (client != null) client.pasteToLaptop(text);
                 Toast.makeText(MainActivity.this, "Pasted on PC Active Window", Toast.LENGTH_SHORT).show();
             });
         }
@@ -648,9 +745,7 @@ public class MainActivity extends AppCompatActivity
         public void fetchLaptopClipboard() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.fetchLaptopClipboard();
-                }
+                if (client != null) client.fetchLaptopClipboard();
             });
         }
 
@@ -658,9 +753,7 @@ public class MainActivity extends AppCompatActivity
         public void peekScreen() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.peekScreen();
-                }
+                if (client != null) client.peekScreen();
             });
         }
 
@@ -669,11 +762,9 @@ public class MainActivity extends AppCompatActivity
             runOnUiThread(() -> {
                 try {
                     String clean = base64Data != null ? base64Data : "";
-                    if (clean.contains(","))
-                        clean = clean.substring(clean.indexOf(",") + 1);
+                    if (clean.contains(",")) clean = clean.substring(clean.indexOf(",") + 1);
                     byte[] bytes = Base64.decode(clean, Base64.DEFAULT);
-                    android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0,
-                            bytes.length);
+                    android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
                     if (bmp != null) {
                         String title = "BridgeScreenshot_" + System.currentTimeMillis();
                         android.provider.MediaStore.Images.Media.insertImage(getContentResolver(), bmp, title,
@@ -694,8 +785,7 @@ public class MainActivity extends AppCompatActivity
                     CharSequence text = clipboard.getPrimaryClip().getItemAt(0).getText();
                     return text != null ? text.toString() : "";
                 }
-            } catch (Exception ignored) {
-            }
+            } catch (Exception ignored) {}
             return "";
         }
 
@@ -717,9 +807,7 @@ public class MainActivity extends AppCompatActivity
         public void requestPcFiles() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.fetchPcFiles();
-                }
+                if (client != null) client.fetchPcFiles();
             });
         }
 
@@ -727,9 +815,7 @@ public class MainActivity extends AppCompatActivity
         public void downloadPcFile(String filename) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.downloadPcFile(filename);
-                }
+                if (client != null) client.downloadPcFile(filename);
                 Toast.makeText(MainActivity.this, "Downloading " + filename + " from PC...", Toast.LENGTH_SHORT).show();
             });
         }
@@ -741,23 +827,31 @@ public class MainActivity extends AppCompatActivity
         }
 
         @JavascriptInterface
+        public boolean isDesktopConnected() {
+            BridgeClient client = getActiveClient();
+            return client != null && client.isDesktopConnected();
+        }
+
+        @JavascriptInterface
         public void reconnect() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.connect();
-                }
+                if (client != null) client.connect();
                 Toast.makeText(MainActivity.this, "Reconnecting to Relay...", Toast.LENGTH_SHORT).show();
             });
+        }
+
+        @JavascriptInterface
+        public String getRelayHost() {
+            return getSharedPreferences("bridge_prefs", MODE_PRIVATE)
+                    .getString("relay_host", "gintama-remote-desktop.onrender.com");
         }
 
         @JavascriptInterface
         public void requestCamPeek() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.requestCamPeek();
-                }
+                if (client != null) client.requestCamPeek();
             });
         }
 
@@ -765,9 +859,7 @@ public class MainActivity extends AppCompatActivity
         public void startSentry(int threshold) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.startSentry(threshold);
-                }
+                if (client != null) client.startSentry(threshold);
                 Toast.makeText(MainActivity.this, "🛡️ Arming Sentry Guard...", Toast.LENGTH_SHORT).show();
             });
         }
@@ -776,9 +868,7 @@ public class MainActivity extends AppCompatActivity
         public void stopSentry() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.stopSentry();
-                }
+                if (client != null) client.stopSentry();
                 Toast.makeText(MainActivity.this, "🛡️ Disarming Sentry Guard...", Toast.LENGTH_SHORT).show();
             });
         }
@@ -787,26 +877,27 @@ public class MainActivity extends AppCompatActivity
         public void checkSentryStatus() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.checkSentryStatus();
-                }
+                if (client != null) client.checkSentryStatus();
             });
         }
 
         @JavascriptInterface
         public void saveSettings(String host) {
             runOnUiThread(() -> {
+                String cleanHost = (host != null && !host.trim().isEmpty())
+                        ? host.trim()
+                        : "gintama-remote-desktop.onrender.com";
                 getSharedPreferences("bridge_prefs", MODE_PRIVATE)
                         .edit()
-                        .putString("relay_host", host)
+                        .putString("relay_host", cleanHost)
                         .apply();
 
                 BridgeClient client = getActiveClient();
                 if (client != null) {
-                    client.setRelayHost(host);
+                    client.setRelayHost(cleanHost);
                     client.connect();
                 }
-                Toast.makeText(MainActivity.this, "Connecting to: " + host, Toast.LENGTH_SHORT).show();
+                Toast.makeText(MainActivity.this, "Connecting to: " + cleanHost, Toast.LENGTH_SHORT).show();
             });
         }
     }

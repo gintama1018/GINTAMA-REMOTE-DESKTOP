@@ -21,7 +21,8 @@ const messageQueues = new Map(); // deviceId -> [ { msg_id, envelope, expiresAt 
 
 // HTTP Server
 const server = http.createServer((req, res) => {
-  const url = new URL(req.url, `http://${req.headers.host}`);
+  const host = req.headers && req.headers.host ? req.headers.host : `localhost:${PORT}`;
+  const url = new URL(req.url || '/', `http://${host}`);
   res.setHeader('Content-Type', 'application/json');
 
   // CORS for dev convenience
@@ -107,11 +108,23 @@ const server = http.createServer((req, res) => {
     }));
   }
 
-  // Helper to read JSON body
+  // Helper to read JSON body (capped at 64KB for pairing/REST)
   function readJson(callback) {
     let body = '';
-    req.on('data', chunk => { body += chunk; });
+    let size = 0;
+    let aborted = false;
+    req.on('data', chunk => {
+      if (aborted) return;
+      size += chunk.length;
+      if (size > 65536) {
+        aborted = true;
+        callback(new Error('Payload too large'));
+        return;
+      }
+      body += chunk;
+    });
     req.on('end', () => {
+      if (aborted) return;
       try {
         const json = body ? JSON.parse(body) : {};
         callback(null, json);
@@ -183,12 +196,13 @@ const server = http.createServer((req, res) => {
   res.end(JSON.stringify({ error: 'Not found' }));
 });
 
-// WebSocket Server
-const wss = new WebSocketServer({ server, path: '/v1/connect', maxPayload: 10 * 1024 * 1024 });
+// WebSocket Server (50 MB maxPayload supports up to ~35 MB raw files in Base64 JSON)
+const MAX_QUEUE_DEPTH = 100;
+const wss = new WebSocketServer({ server, path: '/v1/connect', maxPayload: 50 * 1024 * 1024 });
 
 wss.on('connection', (ws, req) => {
   const host = req.headers && req.headers.host ? req.headers.host : 'localhost:8765';
-  const url = new URL(req.url, `http://${host}`);
+  const url = new URL(req.url || '/v1/connect', `http://${host}`);
   const deviceId = url.searchParams.get('deviceId');
   const role = url.searchParams.get('role') || 'client';
 
@@ -197,12 +211,15 @@ wss.on('connection', (ws, req) => {
     return;
   }
 
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+
   console.log(`[Relay] Device connected: ${deviceId} (${role})`);
 
   // Displace previous connection for this device if any
   const existing = devices.get(deviceId);
-  if (existing && existing.ws && existing.ws.readyState === WebSocket.OPEN) {
-    existing.ws.close(4002, 'Newer connection opened');
+  if (existing && existing.ws && existing.ws !== ws) {
+    try { existing.ws.close(4002, 'Newer connection opened'); } catch {}
   }
 
   devices.set(deviceId, {
@@ -217,12 +234,12 @@ wss.on('connection', (ws, req) => {
   // Notify this newly connected device of currently connected peers
   devices.forEach((info, peerId) => {
     if (peerId !== deviceId && info.ws && info.ws.readyState === WebSocket.OPEN) {
-      ws.send(JSON.stringify({
+      safeSend(ws, {
         class: 'presence',
         device: peerId,
         status: 'online',
         timestamp: Date.now()
-      }));
+      });
     }
   });
 
@@ -230,6 +247,9 @@ wss.on('connection', (ws, req) => {
   deliverQueue(deviceId, ws);
 
   ws.on('message', (data) => {
+    ws.isAlive = true;
+    const dev = devices.get(deviceId);
+    if (dev && dev.ws === ws) dev.lastSeen = Date.now();
     try {
       const envelope = JSON.parse(data.toString());
       handleEnvelope(deviceId, envelope, ws);
@@ -253,6 +273,16 @@ wss.on('connection', (ws, req) => {
   });
 });
 
+function safeSend(ws, payloadObj) {
+  if (!ws || ws.readyState !== WebSocket.OPEN) return false;
+  try {
+    ws.send(JSON.stringify(payloadObj));
+    return true;
+  } catch (err) {
+    return false;
+  }
+}
+
 function handleEnvelope(fromDeviceId, envelope, senderWs) {
   const targetId = envelope.to;
   if (!targetId) return;
@@ -261,34 +291,41 @@ function handleEnvelope(fromDeviceId, envelope, senderWs) {
 
   // If recipient is connected, route immediately
   if (recipient && recipient.ws && recipient.ws.readyState === WebSocket.OPEN) {
-    recipient.ws.send(JSON.stringify(envelope));
-    // Send ack back to sender
-    senderWs.send(JSON.stringify({
-      class: 'ack',
-      msg_id: envelope.msg_id,
-      delivered: true
-    }));
-  } else {
-    // Recipient is offline: enqueue message
-    if (!messageQueues.has(targetId)) {
-      messageQueues.set(targetId, []);
+    const sent = safeSend(recipient.ws, envelope);
+    if (sent) {
+      safeSend(senderWs, {
+        class: 'ack',
+        msg_id: envelope.msg_id,
+        delivered: true
+      });
+      return;
     }
-    const queue = messageQueues.get(targetId);
-    queue.push({
-      msg_id: envelope.msg_id,
-      envelope,
-      expiresAt: Date.now() + (envelope.ttl_s || 300) * 1000
-    });
-
-    console.log(`[Relay] Queued message ${envelope.msg_id} for offline device ${targetId} (queue size: ${queue.length})`);
-
-    senderWs.send(JSON.stringify({
-      class: 'ack',
-      msg_id: envelope.msg_id,
-      delivered: false,
-      queued: true
-    }));
   }
+
+  // Recipient is offline or write failed: prune expired and enqueue if interactive/file/alert
+  const now = Date.now();
+  const prevQueue = messageQueues.get(targetId) || [];
+  const queue = prevQueue.filter(item => item.expiresAt > now);
+
+  if (queue.length >= MAX_QUEUE_DEPTH) {
+    queue.shift(); // Evict oldest so memory stays bounded
+  }
+
+  queue.push({
+    msg_id: envelope.msg_id,
+    envelope,
+    expiresAt: now + Math.min(envelope.ttl_s || 300, 600) * 1000
+  });
+  messageQueues.set(targetId, queue);
+
+  console.log(`[Relay] Queued message ${envelope.msg_id} for offline device ${targetId} (queue size: ${queue.length})`);
+
+  safeSend(senderWs, {
+    class: 'ack',
+    msg_id: envelope.msg_id,
+    delivered: false,
+    queued: true
+  });
 }
 
 function deliverQueue(deviceId, ws) {
@@ -296,30 +333,56 @@ function deliverQueue(deviceId, ws) {
   if (!queue || queue.length === 0) return;
 
   const now = Date.now();
-  const validMessages = [];
+  const remaining = [];
 
-  for (const item of queue) {
-    if (item.expiresAt > now) {
-      ws.send(JSON.stringify(item.envelope));
+  for (let i = 0; i < queue.length; i++) {
+    const item = queue[i];
+    if (item.expiresAt <= now) continue;
+    if (ws.readyState === WebSocket.OPEN && safeSend(ws, item.envelope)) {
+      continue;
     }
+    remaining.push(item);
   }
-  // Clear delivered queue
-  messageQueues.set(deviceId, []);
+  messageQueues.set(deviceId, remaining);
 }
 
 function broadcastPresence(deviceId, status) {
   // Send presence notice to other connected peers
   devices.forEach((info, peerId) => {
     if (peerId !== deviceId && info.ws && info.ws.readyState === WebSocket.OPEN) {
-      info.ws.send(JSON.stringify({
+      safeSend(info.ws, {
         class: 'presence',
         device: deviceId,
         status: status,
         timestamp: Date.now()
-      }));
+      });
     }
   });
 }
+
+// Sweep stale WebSockets & expired queues every 25s
+setInterval(() => {
+  const now = Date.now();
+
+  wss.clients.forEach((ws) => {
+    if (ws.isAlive === false) {
+      console.log('[Relay] Terminating dead/half-open WebSocket connection');
+      return ws.terminate();
+    }
+    ws.isAlive = false;
+    try { ws.ping(); } catch {}
+  });
+
+  // Clean expired tickets & queued messages
+  pairingTickets.forEach((rec, key) => {
+    if (rec.expiresAt <= now || rec.used) pairingTickets.delete(key);
+  });
+  messageQueues.forEach((queue, devId) => {
+    const fresh = queue.filter(item => item.expiresAt > now);
+    if (fresh.length === 0) messageQueues.delete(devId);
+    else if (fresh.length !== queue.length) messageQueues.set(devId, fresh);
+  });
+}, 25000);
 
 // Start Listening
 server.listen(PORT, '0.0.0.0', () => {

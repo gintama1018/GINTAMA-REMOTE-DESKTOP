@@ -18,17 +18,27 @@ public class ApprovalActionReceiver extends BroadcastReceiver {
 
         NotificationHelper.cancelNotification(context, rid);
 
+        BridgeClient client = (BridgeService.getInstance() != null && BridgeService.getInstance().getBridgeClient() != null)
+                ? BridgeService.getInstance().getBridgeClient()
+                : bridgeClientInstance;
+
+        if (client == null || !client.isConnected()) {
+            Toast.makeText(context, "Relay offline — open Bridge Remote app to retry", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
         if ("ACTION_ALLOW".equals(action)) {
-            if (bridgeClientInstance != null) {
-                bridgeClientInstance.sendDecision(rid, "allow");
+            client.sendDecision(rid, "allow");
+            if (BridgeService.getInstance() != null) {
+                BridgeService.getInstance().clearPendingApproval(rid);
             }
             Toast.makeText(context, "🟢 Allowed command " + rid, Toast.LENGTH_SHORT).show();
         } else if ("ACTION_DENY".equals(action)) {
-            if (bridgeClientInstance != null) {
-                bridgeClientInstance.sendDecision(rid, "deny");
+            client.sendDecision(rid, "deny");
+            if (BridgeService.getInstance() != null) {
+                BridgeService.getInstance().clearPendingApproval(rid);
             }
             Toast.makeText(context, "🔴 Denied command " + rid, Toast.LENGTH_SHORT).show();
         }
     }
 }
-

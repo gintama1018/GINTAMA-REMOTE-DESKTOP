@@ -308,7 +308,7 @@ namespace BridgeRemote
                 string[] files = (string[])e.Data.GetData(DataFormats.FileDrop);
                 if (files != null && files.Length > 0)
                 {
-                    SendFileToPhoneAsync(files[0]);
+                    SendFilesToPhoneAsync(files);
                 }
             }
         }
@@ -317,101 +317,180 @@ namespace BridgeRemote
         {
             using (OpenFileDialog ofd = new OpenFileDialog())
             {
-                ofd.Title = "Select File to Send to POCO M6 Pro 5G";
+                ofd.Title = "Select File(s) to Send to POCO M6 Pro 5G";
                 ofd.Filter = "All Files (*.*)|*.*";
-                if (ofd.ShowDialog() == DialogResult.OK)
+                ofd.Multiselect = true;
+                if (ofd.ShowDialog() == DialogResult.OK && ofd.FileNames.Length > 0)
                 {
-                    SendFileToPhoneAsync(ofd.FileName);
+                    SendFilesToPhoneAsync(ofd.FileNames);
                 }
             }
         }
 
-        private void SendFileToPhoneAsync(string filePath)
+        private static string EscapeJson(string s)
         {
-            if (isSending) return;
+            if (s == null) return "";
+            StringBuilder sb = new StringBuilder(s.Length + 8);
+            foreach (char c in s)
+            {
+                if (c == '\\') sb.Append("\\\\");
+                else if (c == '\"') sb.Append("\\\"");
+                else if (c == '\b') sb.Append("\\b");
+                else if (c == '\f') sb.Append("\\f");
+                else if (c == '\n') sb.Append("\\n");
+                else if (c == '\r') sb.Append("\\r");
+                else if (c == '\t') sb.Append("\\t");
+                else sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
+        private static string ExtractJsonError(string json, string fallback)
+        {
+            if (string.IsNullOrEmpty(json)) return fallback;
+            int idx = json.IndexOf("\"error\":\"");
+            if (idx >= 0)
+            {
+                int start = idx + 9;
+                int end = json.IndexOf("\"", start);
+                if (end > start) return json.Substring(start, end - start);
+            }
+            return fallback;
+        }
+
+        private void SendFilesToPhoneAsync(string[] filePaths)
+        {
+            if (isSending || filePaths == null || filePaths.Length == 0) return;
             isSending = true;
 
-            string fileName = Path.GetFileName(filePath);
-            long fileBytes = 0;
-            try { fileBytes = new FileInfo(filePath).Length; } catch {}
-            string sizeStr = (fileBytes / (1024.0 * 1024.0)).ToString("0.0") + " MB";
-
-            dropIconLabel.Text = "🚀";
-            dropMainLabel.Text = "Sending " + fileName;
-            dropMainLabel.ForeColor = colCyan;
-            dropSubLabel.Text = sizeStr + " • Streaming to phone...";
-            progressBar.Visible = true;
-
             ThreadPool.QueueUserWorkItem((state) => {
-                string error = null;
-                try
+                int successCount = 0;
+                string lastError = null;
+                string lastFile = Path.GetFileName(filePaths[0]);
+
+                foreach (string filePath in filePaths)
                 {
-                    // Call local Agent IPC endpoint
-                    HttpWebRequest request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:48484/send-file");
-                    request.Method = "POST";
-                    request.ContentType = "application/json";
-                    request.Timeout = 60000;
+                    string fileName = Path.GetFileName(filePath);
+                    lastFile = fileName;
+                    long fileBytes = 0;
+                    try { fileBytes = new FileInfo(filePath).Length; } catch {}
+                    string sizeStr = (fileBytes / (1024.0 * 1024.0)).ToString("0.0") + " MB";
 
-                    // Escape path JSON
-                    string json = "{\"filePath\":\"" + filePath.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\"}";
-                    byte[] data = Encoding.UTF8.GetBytes(json);
-                    request.ContentLength = data.Length;
-
-                    using (Stream stream = request.GetRequestStream())
+                    if (!this.IsDisposed && this.IsHandleCreated)
                     {
-                        stream.Write(data, 0, data.Length);
+                        this.Invoke((MethodInvoker)delegate {
+                            dropIconLabel.Text = "🚀";
+                            dropMainLabel.Text = "Sending " + fileName;
+                            dropMainLabel.ForeColor = colCyan;
+                            dropSubLabel.Text = sizeStr + " • Streaming to phone...";
+                            progressBar.Visible = true;
+                        });
                     }
 
-                    using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
-                    using (StreamReader reader = new StreamReader(response.GetResponseStream()))
+                    try
                     {
-                        string result = reader.ReadToEnd();
-                        if (!result.Contains("\"ok\":true"))
+                        HttpWebRequest request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:48484/send-file");
+                        request.Method = "POST";
+                        request.ContentType = "application/json";
+                        request.Timeout = 120000;
+
+                        string json = "{\"filePath\":\"" + EscapeJson(filePath) + "\"}";
+                        byte[] data = Encoding.UTF8.GetBytes(json);
+                        request.ContentLength = data.Length;
+
+                        using (Stream stream = request.GetRequestStream())
                         {
-                            error = "Agent responded with error";
+                            stream.Write(data, 0, data.Length);
+                        }
+
+                        using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
+                        using (StreamReader reader = new StreamReader(response.GetResponseStream()))
+                        {
+                            string result = reader.ReadToEnd();
+                            if (result.Contains("\"ok\":true"))
+                            {
+                                successCount++;
+                            }
+                            else
+                            {
+                                lastError = ExtractJsonError(result, "Agent responded with error");
+                            }
                         }
                     }
+                    catch (WebException wex)
+                    {
+                        if (wex.Response != null)
+                        {
+                            try
+                            {
+                                using (StreamReader reader = new StreamReader(wex.Response.GetResponseStream()))
+                                {
+                                    string errBody = reader.ReadToEnd();
+                                    lastError = ExtractJsonError(errBody, wex.Message);
+                                }
+                            }
+                            catch { lastError = wex.Message; }
+                        }
+                        else
+                        {
+                            lastError = "Desktop Agent is offline. Start Bridge first.";
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        lastError = ex.Message;
+                    }
                 }
-                catch (Exception ex)
+
+                if (!this.IsDisposed && this.IsHandleCreated)
                 {
-                    error = ex.Message;
+                    this.Invoke((MethodInvoker)delegate {
+                        progressBar.Visible = false;
+                        isSending = false;
+
+                        if (lastError == null && successCount > 0)
+                        {
+                            dropIconLabel.Text = "✅";
+                            dropMainLabel.Text = filePaths.Length > 1
+                                ? "Sent " + successCount + " files to Phone!"
+                                : "Sent to POCO M6 Pro 5G!";
+                            dropMainLabel.ForeColor = colGreen;
+                            dropSubLabel.Text = filePaths.Length > 1
+                                ? "All files delivered"
+                                : lastFile + " delivered";
+
+                            trayIcon.ShowBalloonTip(3000, "Bridge Remote ⚡",
+                                filePaths.Length > 1
+                                    ? "Transferred " + successCount + " files to phone!"
+                                    : "Successfully transferred " + lastFile + " to phone!",
+                                ToolTipIcon.Info);
+                        }
+                        else
+                        {
+                            string errText = lastError ?? "Transfer failed";
+                            dropIconLabel.Text = "⚠️";
+                            dropMainLabel.Text = "Transfer Failed";
+                            dropMainLabel.ForeColor = colRed;
+                            dropSubLabel.Text = errText.Length > 38 ? errText.Substring(0, 35) + "..." : errText;
+                            trayIcon.ShowBalloonTip(4000, "Bridge Transfer Failed", errText, ToolTipIcon.Warning);
+                        }
+
+                        System.Windows.Forms.Timer resetTimer = new System.Windows.Forms.Timer();
+                        resetTimer.Interval = 3500;
+                        resetTimer.Tick += (ts, te) => {
+                            resetTimer.Stop();
+                            resetTimer.Dispose();
+                            if (!this.IsDisposed)
+                            {
+                                dropIconLabel.Text = "⚡";
+                                dropMainLabel.Text = "Drag & Drop Files Here";
+                                dropMainLabel.ForeColor = Color.White;
+                                dropSubLabel.Text = "Instant transfer to POCO M6 Pro 5G";
+                            }
+                        };
+                        resetTimer.Start();
+                    });
                 }
-
-                // Update UI on main thread
-                this.Invoke((MethodInvoker)delegate {
-                    progressBar.Visible = false;
-                    isSending = false;
-
-                    if (error == null)
-                    {
-                        dropIconLabel.Text = "✅";
-                        dropMainLabel.Text = "Sent to POCO M6 Pro 5G!";
-                        dropMainLabel.ForeColor = colGreen;
-                        dropSubLabel.Text = fileName + " delivered";
-
-                        trayIcon.ShowBalloonTip(3000, "Bridge Remote ⚡", "Successfully transferred " + fileName + " to phone!", ToolTipIcon.Info);
-                    }
-                    else
-                    {
-                        dropIconLabel.Text = "⚠️";
-                        dropMainLabel.Text = "Transfer Failed";
-                        dropMainLabel.ForeColor = colRed;
-                        dropSubLabel.Text = error.Length > 35 ? error.Substring(0, 32) + "..." : error;
-                    }
-
-                    // Reset UI after 3 seconds
-                    System.Windows.Forms.Timer resetTimer = new System.Windows.Forms.Timer();
-                    resetTimer.Interval = 3000;
-                    resetTimer.Tick += (ts, te) => {
-                        resetTimer.Stop();
-                        resetTimer.Dispose();
-                        dropIconLabel.Text = "⚡";
-                        dropMainLabel.Text = "Drag & Drop Files Here";
-                        dropMainLabel.ForeColor = Color.White;
-                        dropSubLabel.Text = "Instant transfer to POCO M6 Pro 5G";
-                    };
-                    resetTimer.Start();
-                });
             });
         }
 

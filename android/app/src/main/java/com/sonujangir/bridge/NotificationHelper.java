@@ -120,7 +120,7 @@ public class NotificationHelper {
         }
     }
 
-    public static void showFileReceivedNotification(Context context, String filename, java.io.File file, long sizeBytes) {
+    public static void showFileReceivedNotification(Context context, String filename, android.net.Uri contentUri, long sizeBytes) {
         createFileNotificationChannel(context);
 
         String mimeType = "*/*";
@@ -135,14 +135,8 @@ public class NotificationHelper {
         PendingIntent openPendingIntent = null;
         PendingIntent sharePendingIntent = null;
 
-        if (file != null && file.exists()) {
+        if (contentUri != null) {
             try {
-                android.net.Uri contentUri = androidx.core.content.FileProvider.getUriForFile(
-                        context,
-                        context.getPackageName() + ".fileprovider",
-                        file
-                );
-
                 Intent openIntent = new Intent(Intent.ACTION_VIEW);
                 openIntent.setDataAndType(contentUri, mimeType);
                 openIntent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -240,9 +234,6 @@ public class NotificationHelper {
         Intent openIntent = new Intent(context, MainActivity.class);
         openIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
         openIntent.putExtra("sentry_alert", true);
-        if (alertData != null) {
-            openIntent.putExtra("sentry_data", alertData.toString());
-        }
 
         PendingIntent pi = PendingIntent.getActivity(
                 context,

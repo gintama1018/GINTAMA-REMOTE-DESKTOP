@@ -94,6 +94,9 @@ namespace BridgeDesktop
         [STAThread]
         static int Main(string[] args)
         {
+            Console.InputEncoding = System.Text.Encoding.UTF8;
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+
             if (args.Length == 0)
             {
                 Console.WriteLine("Usage: bridge_native.exe <screenshot|get-clipboard|set-clipboard|paste-clipboard> [args...]");
@@ -168,7 +171,7 @@ namespace BridgeDesktop
                     }
                     else
                     {
-                        using (StreamReader reader = new StreamReader(Console.OpenStandardInput()))
+                        using (StreamReader reader = new StreamReader(Console.OpenStandardInput(), System.Text.Encoding.UTF8))
                         {
                             text = reader.ReadToEnd();
                         }

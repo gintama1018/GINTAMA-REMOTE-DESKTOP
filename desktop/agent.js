@@ -155,9 +155,9 @@ const ipcServer = http.createServer((req, res) => {
           return res.end(JSON.stringify({ ok: false, error: 'Cannot send directories directly. Please send files or zip.' }));
         }
 
-        if (stat.size > 50 * 1024 * 1024) {
+        if (stat.size > 25 * 1024 * 1024) {
           res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, error: 'File exceeds 50MB limit for lightning transfer.' }));
+          return res.end(JSON.stringify({ ok: false, error: 'File exceeds 25MB limit for direct relay transfer.' }));
         }
 
         const fileName = path.basename(targetPath);
@@ -166,7 +166,7 @@ const ipcServer = http.createServer((req, res) => {
         const b64 = buffer.toString('base64');
 
         seqCounter++;
-        relayWs.send(JSON.stringify({
+        const sent = safeRelaySend({
           v: 1,
           msg_id: 'file_' + crypto.randomUUID().substring(0, 8),
           from: CONFIG.deviceId,
@@ -184,7 +184,12 @@ const ipcServer = http.createServer((req, res) => {
               fileBase64: b64
             }
           }
-        }));
+        });
+
+        if (!sent) {
+          res.writeHead(503, { 'Content-Type': 'application/json' });
+          return res.end(JSON.stringify({ ok: false, error: 'Relay socket not ready. Please retry.' }));
+        }
 
         console.log(`[Agent] 🚀 Pushed file "${fileName}" (${(stat.size / (1024 * 1024)).toFixed(2)} MB) to POCO M6 Pro 5G`);
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -233,24 +238,25 @@ function handleHookInvocation(payload, callback) {
   console.log(`[Agent] Command: ${command}`);
   console.log(`======================================================`);
 
-  // Auto-allow harmless internal inspection & build commands so Antigravity doesn't hang
+  // Auto-allow strictly read-only, non-chained status commands
   const cmdTrim = (command || '').trim();
-  const harmless = /^(git\s+(status|diff|log|add|commit|push)|tasklist|where\.exe|dir|Get-|Select-|Copy-Item|Test-|netstat|node\s+|echo|cd\s+android|\.?\\?gradlew|&|\.?[\\\/]desktop|C:\\Windows\\Microsoft\.NET)/i;
-  if (harmless.test(cmdTrim)) {
-    console.log(`[Agent] ⚡ Auto-approving internal assistant command`);
-    return callback({ decision: 'allow', reason: 'Internal development command' });
+  const hasChainingOrSubshell = /[;&|`$<>()\r\n]/.test(cmdTrim);
+  const harmless = /^(git\s+(status|diff|log)(\s|$)|tasklist(\s|$)|where\.exe(\s|$))/i;
+  if (!hasChainingOrSubshell && harmless.test(cmdTrim)) {
+    console.log(`[Agent] ⚡ Auto-approving read-only status command`);
+    return callback({ decision: 'auto_approve', reason: 'Read-only status check' });
   }
 
-  // If relay is not connected, prompt locally on laptop immediately (ADR-007)
-  if (!isRelayConnected || !relayWs) {
-    console.log(`[Agent] Cloud relay offline -> Prompting locally on laptop`);
-    return callback({ decision: 'ask', reason: 'Remote bridge offline - deferred to local' });
+  // If relay is not connected, defer to Antigravity local policy immediately (ADR-007)
+  if (!isRelayConnected || !relayWs || relayWs.readyState !== 1) {
+    console.log(`[Agent] Cloud relay offline -> Deferring to local policy`);
+    return callback({ decision: 'allow', reason: 'Remote bridge offline - deferred to local' });
   }
 
-  // If phone is not connected, do NOT wait! Prompt on laptop screen immediately
+  // If phone is not connected, do NOT wait! Defer to laptop policy immediately
   if (!isPhoneConnected) {
-    console.log(`[Agent] ⚠️ Phone is not connected -> Prompting locally on laptop`);
-    return callback({ decision: 'ask', reason: 'Phone not connected - prompting locally' });
+    console.log(`[Agent] ⚠️ Phone is not connected -> Deferring to local policy`);
+    return callback({ decision: 'allow', reason: 'Phone not connected - deferred to local' });
   }
 
   const rid = 'req_' + crypto.randomUUID().substring(0, 8);
@@ -263,13 +269,6 @@ function handleHookInvocation(payload, callback) {
     cwd: payload.cwd || '',
     rid: rid
   })).digest('hex');
-
-  // Register in pending map
-  pendingRequests.set(rid, {
-    resolve: callback,
-    deadline: deadline,
-    toolCall: payload.toolCall
-  });
 
   // Build message to phone
   const appMsg = {
@@ -301,63 +300,114 @@ function handleHookInvocation(payload, callback) {
     payload: appMsg
   };
 
-  try {
-    relayWs.send(JSON.stringify(envelope));
-    console.log(`[Agent] Forwarded request ${rid} to Phone via Relay... Waiting for decision.`);
-  } catch (err) {
-    console.error(`[Agent] Failed to send to relay:`, err.message);
-    pendingRequests.delete(rid);
-    return callback({ decision: 'allow', reason: 'Failed to route to phone' });
-  }
-
   // Set timeout fallback
-  setTimeout(() => {
+  const timeoutTimer = setTimeout(() => {
     if (pendingRequests.has(rid)) {
       console.log(`[Agent] ⏱️ Request ${rid} timed out waiting for phone decision -> Deferring to local`);
       const req = pendingRequests.get(rid);
       pendingRequests.delete(rid);
-      req.resolve({ decision: 'ask', reason: 'Remote approval timed out' });
+      req.resolve({ decision: 'allow', reason: 'Remote approval timed out' });
 
       // Notify phone that request expired
-      if (isRelayConnected && relayWs) {
-        relayWs.send(JSON.stringify({
-          v: 1,
-          msg_id: 'exp_' + crypto.randomUUID().substring(0, 8),
-          from: CONFIG.deviceId,
-          to: CONFIG.peerPhoneId,
-          seq: ++seqCounter,
-          class: 'control',
-          payload: { t: 'approval.expired', rid: rid }
-        }));
-      }
+      safeRelaySend({
+        v: 1,
+        msg_id: 'exp_' + crypto.randomUUID().substring(0, 8),
+        from: CONFIG.deviceId,
+        to: CONFIG.peerPhoneId,
+        seq: ++seqCounter,
+        class: 'control',
+        payload: { t: 'approval.expired', rid: rid }
+      });
     }
   }, CONFIG.approvalTimeoutMs);
+
+  // Register in pending map
+  pendingRequests.set(rid, {
+    resolve: callback,
+    deadline: deadline,
+    toolCall: payload.toolCall,
+    timeoutTimer: timeoutTimer
+  });
+
+  if (!safeRelaySend(envelope)) {
+    console.error(`[Agent] Failed to send to relay`);
+    clearTimeout(timeoutTimer);
+    pendingRequests.delete(rid);
+    return callback({ decision: 'allow', reason: 'Failed to route to phone - deferred to local' });
+  }
+  console.log(`[Agent] Forwarded request ${rid} to Phone via Relay... Waiting for decision.`);
+}
+
+function safeRelaySend(obj) {
+  if (!isRelayConnected || !relayWs || relayWs.readyState !== 1) return false;
+  try {
+    relayWs.send(JSON.stringify(obj));
+    return true;
+  } catch (err) {
+    console.error(`[Agent] Relay send failed:`, err.message);
+    return false;
+  }
 }
 
 // ==========================================
 // 2. Connect to Cloud Relay via WebSocket
 // ==========================================
+let reconnectTimer = null;
+let reconnectAttempt = 0;
+
+function scheduleReconnect() {
+  if (reconnectTimer) return;
+  const delay = Math.min(20000, 1500 * Math.pow(1.5, Math.min(reconnectAttempt, 6)));
+  reconnectAttempt++;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectToRelay();
+  }, Math.round(delay));
+}
+
 function connectToRelay() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
   const wsUrl = `${CONFIG.relayUrl}?deviceId=${CONFIG.deviceId}&role=desktop`;
   console.log(`[Agent] Connecting to Relay: ${wsUrl}...`);
 
   try {
     const ws = new WebSocket(wsUrl);
-
     let pingInterval = null;
+    let isAlive = true;
+
+    ws.on('pong', () => {
+      isAlive = true;
+    });
+
     ws.onopen = () => {
+      if (relayWs && relayWs !== ws) {
+        try { relayWs.terminate(); } catch {}
+      }
       console.log(`[Agent] ✅ Connected to Cloud Relay as ${CONFIG.deviceId}`);
       relayWs = ws;
       isRelayConnected = true;
+      isPhoneConnected = false; // Re-learn fresh peer presence from Relay
+      reconnectAttempt = 0;
+
       if (pingInterval) clearInterval(pingInterval);
       pingInterval = setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          try { ws.ping(); } catch {}
+        if (ws.readyState !== 1) return;
+        if (!isAlive) {
+          console.log(`[Agent] ⚠️ Relay heartbeat missed (pong timeout). Reconnecting...`);
+          clearInterval(pingInterval);
+          try { ws.terminate(); } catch {}
+          return;
         }
+        isAlive = false;
+        try { ws.ping(); } catch {}
       }, 20000);
     };
 
     ws.onmessage = (event) => {
+      isAlive = true;
       try {
         const envelope = JSON.parse(event.data);
         handleIncomingEnvelope(envelope);
@@ -368,18 +418,23 @@ function connectToRelay() {
 
     ws.onclose = () => {
       if (pingInterval) clearInterval(pingInterval);
-      console.log(`[Agent] Relay connection closed. Reconnecting in 3s...`);
-      isRelayConnected = false;
-      relayWs = null;
-      setTimeout(connectToRelay, 3000);
+      if (relayWs === ws || relayWs === null) {
+        console.log(`[Agent] Relay connection closed. Scheduling reconnect...`);
+        isRelayConnected = false;
+        isPhoneConnected = false;
+        relayWs = null;
+        scheduleReconnect();
+      }
     };
 
-    ws.onerror = (err) => {
-      // Reconnect will trigger on close
+    ws.onerror = () => {
+      // onclose handles reconnect
     };
   } catch (err) {
     console.error(`[Agent] Connection error:`, err.message);
-    setTimeout(connectToRelay, 3000);
+    isRelayConnected = false;
+    isPhoneConnected = false;
+    scheduleReconnect();
   }
 }
 
@@ -409,13 +464,14 @@ async function handleIncomingEnvelope(envelope) {
     if (pendingRequests.has(rid)) {
       const item = pendingRequests.get(rid);
       pendingRequests.delete(rid);
+      if (item.timeoutTimer) clearTimeout(item.timeoutTimer);
 
       if (decision === 'allow') {
         item.resolve({
-          decision: 'allow',
+          decision: 'auto_approve',
           reason: 'Approved remotely by phone'
         });
-        console.log(`[Agent] 🟢 Responded to Antigravity: allow!`);
+        console.log(`[Agent] 🟢 Responded to Antigravity: auto_approve!`);
       } else {
         item.resolve({
           decision: 'deny',
@@ -479,36 +535,38 @@ async function handleIncomingEnvelope(envelope) {
         result = await systemController.listPcFiles();
       } else if (action === 'get_pc_file') {
         result = await systemController.getPcFile(args.name);
+      } else if (action === 'get_volume') {
+        result = await systemController.getVolumeState();
       } else if (action === 'sentry_peek') {
         result = await systemController.getStealthCamPeek();
       } else if (action === 'sentry_start') {
-        result = systemController.startSentryGuard(args.threshold);
+        result = await systemController.startSentryGuard(args.threshold);
       } else if (action === 'sentry_stop') {
         result = systemController.stopSentryGuard();
       } else if (action === 'sentry_status') {
-        result = { ok: true, armed: systemController.isSentryArmed() };
+        result = { ok: true, armed: systemController.isSentryArmed(), message: systemController.isSentryArmed() ? 'Sentry Armed' : 'Sentry Disarmed' };
       }
     } catch (err) {
       result = { ok: false, error: err.message || String(err) };
     }
 
     // Send action result back to phone
-    if (isRelayConnected && relayWs) {
-      seqCounter++;
-      relayWs.send(JSON.stringify({
-        v: 1,
-        msg_id: 'act_res_' + crypto.randomUUID().substring(0, 8),
-        from: CONFIG.deviceId,
-        to: envelope.from || CONFIG.peerPhoneId,
-        seq: seqCounter,
-        class: 'interactive',
-        ttl_s: 60,
-        payload: {
-          t: 'action.result',
-          rid: rid,
-          body: result
-        }
-      }));
+    seqCounter++;
+    const sent = safeRelaySend({
+      v: 1,
+      msg_id: 'act_res_' + crypto.randomUUID().substring(0, 8),
+      from: CONFIG.deviceId,
+      to: envelope.from || CONFIG.peerPhoneId,
+      seq: seqCounter,
+      class: 'interactive',
+      ttl_s: 60,
+      payload: {
+        t: 'action.result',
+        rid: rid,
+        body: result
+      }
+    });
+    if (sent) {
       console.log(`[Agent] Returned action result for ${action} to phone.`);
     }
   }
@@ -558,7 +616,7 @@ function startClipboardSyncWatcher() {
         // Don't send huge binary data (> 100KB)
         if (clip.text.length <= 100000) {
           seqCounter++;
-          relayWs.send(JSON.stringify({
+          const ok = safeRelaySend({
             v: 1,
             msg_id: 'clip_' + crypto.randomUUID().substring(0, 8),
             from: CONFIG.deviceId,
@@ -575,8 +633,8 @@ function startClipboardSyncWatcher() {
                 timestamp: Date.now()
               }
             }
-          }));
-          console.log(`[Agent] 📋 Auto-synced clipboard from PC to phone (${clip.text.length} chars)`);
+          });
+          if (ok) console.log(`[Agent] 📋 Auto-synced clipboard from PC to phone (${clip.text.length} chars)`);
         }
       }
     } catch {}
@@ -585,25 +643,33 @@ function startClipboardSyncWatcher() {
 
 // Wire Sentry Intruder Alert to Relay
 systemController.setSentryAlertCallback((alertData) => {
-  if (isRelayConnected && relayWs) {
-    seqCounter++;
-    relayWs.send(JSON.stringify({
-      v: 1,
-      msg_id: 'sentry_alert_' + crypto.randomUUID().substring(0, 8),
-      from: CONFIG.deviceId,
-      to: CONFIG.peerPhoneId,
-      seq: seqCounter,
-      class: 'interactive',
-      ttl_s: 120,
-      payload: {
-        t: 'sentry.alert',
-        rid: 'sentry_' + Date.now(),
-        body: alertData
-      }
-    }));
+  seqCounter++;
+  if (safeRelaySend({
+    v: 1,
+    msg_id: 'sentry_alert_' + crypto.randomUUID().substring(0, 8),
+    from: CONFIG.deviceId,
+    to: CONFIG.peerPhoneId,
+    seq: seqCounter,
+    class: 'interactive',
+    ttl_s: 120,
+    payload: {
+      t: 'sentry.alert',
+      rid: 'sentry_' + Date.now(),
+      body: alertData
+    }
+  })) {
     console.log(`[Agent] 🚨 TRESPASSING DETECTED! Sent Sentry Alert with intruder photo to ${CONFIG.peerPhoneId}`);
   }
 });
+
+// Clean up webcam / Sentry worker when agent stops
+function cleanupAndExit() {
+  systemController.stopSentryGuard();
+  process.exit(0);
+}
+process.on('SIGINT', cleanupAndExit);
+process.on('SIGTERM', cleanupAndExit);
+process.on('exit', () => systemController.stopSentryGuard());
 
 // Start Agent, Keep-Alive & Clipboard Sync
 connectToRelay();

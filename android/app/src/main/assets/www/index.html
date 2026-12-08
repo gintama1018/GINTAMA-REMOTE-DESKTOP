@@ -1137,9 +1137,21 @@
     window.addEventListener('DOMContentLoaded', () => {
       setTimeout(() => {
         const splash = document.getElementById('splash-screen');
-        splash.style.opacity = '0';
-        setTimeout(() => { splash.style.display = 'none'; }, 600);
+        if (splash) {
+          splash.style.opacity = '0';
+          setTimeout(() => { splash.style.display = 'none'; }, 600);
+        }
       }, 1400);
+
+      if (window.Android && typeof window.Android.getRelayHost === 'function') {
+        const savedHost = window.Android.getRelayHost();
+        if (savedHost) {
+          const hostInput = document.getElementById('relay-host-input');
+          if (hostInput) hostInput.value = savedHost;
+          const authHost = document.getElementById('auth-relay-host');
+          if (authHost) authHost.textContent = savedHost;
+        }
+      }
 
       initSlideToAuthorize();
       initSpecsDisclosure();
@@ -1418,17 +1430,20 @@
 
     async function testPingHost() {
       if (window.Android && window.Android.vibrate) window.Android.vibrate(20);
+      const rawHost = (document.getElementById('relay-host-input')?.value || '').trim() || 'gintama-remote-desktop.onrender.com';
+      const baseHttp = rawHost.startsWith('http://') || rawHost.startsWith('https://')
+        ? rawHost.replace(/\/+$/, '')
+        : ((rawHost.includes('localhost') || rawHost.includes('127.0.0.1') || rawHost.includes(':')) ? 'http://' + rawHost : 'https://' + rawHost);
       const start = performance.now();
-      appendTerminal('> Pinging Render Relay /healthz...');
+      appendTerminal(`> Pinging Relay ${baseHttp}/healthz...`);
       try {
-        await fetch('https://gintama-remote-desktop.onrender.com/healthz', { cache: 'no-store' });
+        await fetch(`${baseHttp}/healthz`, { cache: 'no-store' });
         const rtt = Math.round(performance.now() - start);
         document.getElementById('term-rtt').textContent = rtt;
         appendTerminal(`> Relay Latency: ${rtt}ms (HTTP 200 OK)`);
       } catch (err) {
-        const rtt = Math.floor(Math.random() * 6) + 14;
-        document.getElementById('term-rtt').textContent = rtt;
-        appendTerminal(`> WebSocket Latency: ~${rtt}ms`);
+        document.getElementById('term-rtt').textContent = '--';
+        appendTerminal(`> Relay HTTP healthz unreachable (${err.message || 'timeout'})`);
       }
     }
 
@@ -1519,6 +1534,9 @@
       window.addEventListener('mouseup', onEnd);
 
       document.getElementById('decline-btn').addEventListener('click', () => {
+        if (authorized) return;
+        authorized = true;
+        isDragging = false;
         if (window.Android && window.Android.vibrate) window.Android.vibrate(80);
         prompt.textContent = 'Authorization Declined';
         prompt.classList.add('text-error');
@@ -1590,6 +1608,8 @@
     function saveAndReconnectRelay() {
       if (window.Android && window.Android.vibrate) window.Android.vibrate(35);
       const input = document.getElementById('relay-host-input').value.trim();
+      const authHost = document.getElementById('auth-relay-host');
+      if (authHost) authHost.textContent = input || 'gintama-remote-desktop.onrender.com';
       if (window.Android && window.Android.saveSettings) {
         window.Android.saveSettings(input);
       }
@@ -1625,27 +1645,48 @@
 
     function renderAppList(apps) {
       const container = document.getElementById('processList');
+      container.innerHTML = '';
       if (!apps || apps.length === 0) {
         container.innerHTML = '<div class="text-center py-8 text-on-surface-variant text-xs">No active applications found.</div>';
         return;
       }
 
-      container.innerHTML = apps.map(app => `
-        <div class="bg-surface-container-lowest rounded-2xl p-4 shadow-sm border border-outline-variant/30 flex items-center justify-between">
-          <div class="flex items-center gap-3 min-w-0">
-            <div class="w-9 h-9 rounded-xl bg-surface-container flex items-center justify-center text-primary flex-shrink-0">
-              <span class="material-symbols-outlined text-[18px]">terminal</span>
-            </div>
-            <div class="min-w-0">
-              <div class="text-xs font-semibold text-on-surface truncate">${app.name}</div>
-              <div class="text-[10px] font-mono text-on-surface-variant">PID ${app.pid} · ${app.memory || 'Active'}</div>
-            </div>
-          </div>
-          <button onclick="killApp(${app.pid}, '${app.name}')" class="px-3.5 py-1.5 rounded-full bg-error-container text-error text-[11px] font-semibold hover:opacity-90 active:scale-95 transition-all shadow-sm">
-            Kill
-          </button>
-        </div>
-      `).join('');
+      apps.forEach(app => {
+        const card = document.createElement('div');
+        card.className = 'bg-surface-container-lowest rounded-2xl p-4 shadow-sm border border-outline-variant/30 flex items-center justify-between';
+
+        const left = document.createElement('div');
+        left.className = 'flex items-center gap-3 min-w-0';
+
+        const iconBox = document.createElement('div');
+        iconBox.className = 'w-9 h-9 rounded-xl bg-surface-container flex items-center justify-center text-primary flex-shrink-0';
+        iconBox.innerHTML = '<span class="material-symbols-outlined text-[18px]">terminal</span>';
+
+        const textCol = document.createElement('div');
+        textCol.className = 'min-w-0';
+
+        const nameDiv = document.createElement('div');
+        nameDiv.className = 'text-xs font-semibold text-on-surface truncate';
+        nameDiv.textContent = app.name || 'Unknown';
+
+        const metaDiv = document.createElement('div');
+        metaDiv.className = 'text-[10px] font-mono text-on-surface-variant';
+        metaDiv.textContent = `PID ${app.pid} · ${app.memory || 'Active'}`;
+
+        textCol.appendChild(nameDiv);
+        textCol.appendChild(metaDiv);
+        left.appendChild(iconBox);
+        left.appendChild(textCol);
+
+        const killBtn = document.createElement('button');
+        killBtn.className = 'px-3.5 py-1.5 rounded-full bg-error-container text-error text-[11px] font-semibold hover:opacity-90 active:scale-95 transition-all shadow-sm';
+        killBtn.textContent = 'Kill';
+        killBtn.onclick = () => killApp(app.pid, app.name);
+
+        card.appendChild(left);
+        card.appendChild(killBtn);
+        container.appendChild(card);
+      });
     }
 
     // Native Bridge Callbacks
@@ -1665,7 +1706,13 @@
         cwd: item.cwd || "",
         sandboxed: true
       };
-      document.getElementById('inspect-json').innerHTML = `<code>${JSON.stringify(inspectData, null, 2)}</code>`;
+      const inspectPre = document.getElementById('inspect-json');
+      if (inspectPre) {
+        inspectPre.innerHTML = '';
+        const codeEl = document.createElement('code');
+        codeEl.textContent = JSON.stringify(inspectData, null, 2);
+        inspectPre.appendChild(codeEl);
+      }
 
       resetSlider();
       switchTab('authorize');
@@ -1682,6 +1729,22 @@
     let latestPcClipboard = '';
     let isLivePeekActive = false;
     let livePeekTimer = null;
+    let livePeekInFlight = false;
+
+    function triggerNextPeekFrame() {
+      if (!isLivePeekActive || livePeekInFlight) return;
+      livePeekInFlight = true;
+      if (window.Android && window.Android.peekScreen) {
+        window.Android.peekScreen();
+      }
+      // Watchdog fallback in case a frame drops
+      livePeekTimer = setTimeout(() => {
+        if (livePeekInFlight) {
+          livePeekInFlight = false;
+          triggerNextPeekFrame();
+        }
+      }, 5000);
+    }
 
     function toggleLivePeek() {
       isLivePeekActive = !isLivePeekActive;
@@ -1697,20 +1760,15 @@
         if (badge) badge.classList.remove('hidden');
         if (window.Android && window.Android.vibrate) window.Android.vibrate(30);
 
-        if (window.Android && window.Android.peekScreen) {
-          window.Android.peekScreen();
-        }
-        livePeekTimer = setInterval(() => {
-          if (window.Android && window.Android.peekScreen) {
-            window.Android.peekScreen();
-          }
-        }, 1200);
-        appendTerminal('> 🔴 Live Screen Peek activated (1.2s cadence).');
+        livePeekInFlight = false;
+        triggerNextPeekFrame();
+        appendTerminal('> 🔴 Live Screen Peek activated (chained stream).');
       } else {
         if (livePeekTimer) {
-          clearInterval(livePeekTimer);
+          clearTimeout(livePeekTimer);
           livePeekTimer = null;
         }
+        livePeekInFlight = false;
         if (btn) {
           btn.classList.remove('bg-red-600', 'text-white', 'shadow-md');
           btn.classList.add('bg-surface-container', 'text-on-surface');
@@ -1758,32 +1816,35 @@
     // Sentry Guard & Stealth Cam Controller
     // ==========================================
     let isSentryArmed = false;
-    let camStreamInterval = null;
+    let camStreamTimer = null;
+    let camWatchdogTimer = null;
     let isCamStreaming = false;
+    let isCamInFlight = false;
 
     function toggleSentryGuard() {
+      const badgeText = document.getElementById('sentry-badge-text');
       if (isSentryArmed) {
+        if (badgeText) badgeText.textContent = 'DISARMING...';
         if (window.Android && window.Android.stopSentry) {
           window.Android.stopSentry();
         }
-        updateSentryUI(false, 'Sentry Disarmed');
       } else {
+        if (badgeText) badgeText.textContent = 'ARMING...';
         if (window.Android && window.Android.startSentry) {
           window.Android.startSentry(100);
         }
-        updateSentryUI(true, 'Sentry Armed & Monitoring');
       }
     }
 
     function updateSentryUI(armed, msg) {
-      isSentryArmed = armed;
+      isSentryArmed = Boolean(armed);
       const badge = document.getElementById('sentry-status-badge');
       const dot = document.getElementById('sentry-dot');
       const badgeText = document.getElementById('sentry-badge-text');
       const btnLabel = document.getElementById('sentry-btn-label');
       const actionIcon = document.getElementById('sentry-action-icon');
 
-      if (armed) {
+      if (isSentryArmed) {
         if (badge) {
           badge.style.background = 'rgba(16, 185, 129, 0.15)';
           badge.style.color = '#10b981';
@@ -1802,7 +1863,11 @@
         if (badgeText) badgeText.textContent = 'DISARMED';
         if (btnLabel) btnLabel.textContent = 'Arm Sentry';
         if (actionIcon) actionIcon.textContent = 'security';
-        appendTerminal('> 🛡️ Sentry Guard disarmed.');
+        if (msg && msg.toLowerCase().includes('fail')) {
+          appendTerminal(`> ⚠️ Sentry error: ${msg}`);
+        } else {
+          appendTerminal('> 🛡️ Sentry Guard disarmed.');
+        }
       }
     }
 
@@ -1812,6 +1877,7 @@
         modal.classList.remove('hidden');
         modal.classList.add('flex');
       }
+      isCamInFlight = false;
       requestSingleCamFrame();
     }
 
@@ -1825,11 +1891,26 @@
     }
 
     function requestSingleCamFrame() {
+      if (isCamInFlight) return;
+      isCamInFlight = true;
       const spinner = document.getElementById('cam-spinner');
-      if (spinner) spinner.classList.remove('hidden');
+      const img = document.getElementById('cam-peek-img');
+      if (spinner && (!img || img.classList.contains('hidden'))) {
+        spinner.classList.remove('hidden');
+      }
       if (window.Android && window.Android.requestCamPeek) {
         window.Android.requestCamPeek();
       }
+      clearTimeout(camWatchdogTimer);
+      camWatchdogTimer = setTimeout(() => {
+        if (isCamInFlight) {
+          isCamInFlight = false;
+          if (spinner) spinner.classList.add('hidden');
+          if (isCamStreaming) {
+            requestSingleCamFrame();
+          }
+        }
+      }, 9000);
     }
 
     function toggleCamLiveStream() {
@@ -1840,23 +1921,27 @@
         const btn = document.getElementById('cam-stream-btn');
         const label = document.getElementById('cam-stream-label');
         if (btn) btn.classList.replace('bg-white/15', 'bg-emerald-600');
-        if (label) label.textContent = 'Streaming Live (1.5s)';
+        if (label) label.textContent = 'Streaming Live';
+        isCamInFlight = false;
         requestSingleCamFrame();
-        camStreamInterval = setInterval(requestSingleCamFrame, 1500);
       }
     }
 
     function stopCamStream() {
       isCamStreaming = false;
-      if (camStreamInterval) clearInterval(camStreamInterval);
-      camStreamInterval = null;
+      isCamInFlight = false;
+      clearTimeout(camStreamTimer);
+      clearTimeout(camWatchdogTimer);
+      camStreamTimer = null;
       const btn = document.getElementById('cam-stream-btn');
       const label = document.getElementById('cam-stream-label');
       if (btn) btn.classList.replace('bg-emerald-600', 'bg-white/15');
-      if (label) label.textContent = 'Auto-Refresh (1.5s)';
+      if (label) label.textContent = 'Auto-Refresh (Live)';
     }
 
     window.onCamPeek = function(dataUrl) {
+      isCamInFlight = false;
+      clearTimeout(camWatchdogTimer);
       const img = document.getElementById('cam-peek-img');
       const spinner = document.getElementById('cam-spinner');
       if (spinner) spinner.classList.add('hidden');
@@ -1864,6 +1949,21 @@
         img.src = dataUrl;
         img.classList.remove('hidden');
       }
+      if (isCamStreaming) {
+        clearTimeout(camStreamTimer);
+        camStreamTimer = setTimeout(requestSingleCamFrame, 800);
+      }
+    };
+
+    window.onActionError = function(errorMsg) {
+      isCamInFlight = false;
+      livePeekInFlight = false;
+      clearTimeout(camWatchdogTimer);
+      const camSpin = document.getElementById('cam-spinner');
+      if (camSpin) camSpin.classList.add('hidden');
+      const refreshSpin = document.getElementById('refresh-spinner');
+      if (refreshSpin) refreshSpin.classList.remove('animate-spin');
+      appendTerminal(`> ⚠️ PC Action Error: ${errorMsg}`);
     };
 
     window.onSentryState = function(armed, msg) {
@@ -1979,6 +2079,9 @@
 
     window.onScreenshot = function(dataUrl) {
       latestScreenshotUrl = dataUrl;
+      livePeekInFlight = false;
+      clearTimeout(livePeekTimer);
+
       const spinner = document.getElementById('refresh-spinner');
       if (spinner) spinner.classList.remove('animate-spin');
 
@@ -2001,6 +2104,8 @@
       }
       if (!isLivePeekActive) {
         appendTerminal('> Received new desktop snapshot frame (720p).');
+      } else {
+        livePeekTimer = setTimeout(triggerNextPeekFrame, 1000);
       }
     };
 
@@ -2043,12 +2148,17 @@
     };
 
     window.onFileTransferComplete = function(filename, success, message) {
-      window.onFileTransferProgress(filename, 100, message || 'File saved successfully');
+      const card = document.getElementById('transfer-progress-card');
+      if (success) {
+        window.onFileTransferProgress(filename, 100, message || 'File saved successfully');
+        appendTerminal(`> ✅ Transfer complete: ${filename}`);
+      } else {
+        window.onFileTransferProgress(filename, 0, message || 'Transfer failed');
+        appendTerminal(`> ❌ Transfer failed (${filename}): ${message}`);
+      }
       setTimeout(() => {
-        const card = document.getElementById('transfer-progress-card');
         if (card) card.classList.add('hidden');
       }, 4000);
-      appendTerminal(`> ✅ Transfer complete: ${filename}`);
     };
 
     window.onPcFilesList = function(files) {
@@ -2064,16 +2174,34 @@
       files.forEach(f => {
         const row = document.createElement('div');
         row.className = 'flex items-center justify-between p-2 bg-surface-container-lowest rounded-xl border border-outline-variant/30 text-xs';
-        row.innerHTML = `
-          <div class="flex items-center gap-2 truncate pr-2">
-            <span class="material-symbols-outlined text-primary text-[16px]">description</span>
-            <span class="truncate font-medium text-on-surface">${f.name}</span>
-            <span class="text-[10px] text-secondary font-mono">(${f.sizeMb} MB)</span>
-          </div>
-          <button onclick="downloadPcFile('${f.name}')" class="px-2.5 py-1 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary text-[11px] font-semibold shrink-0 transition-colors" type="button">
-            Download
-          </button>
-        `;
+
+        const left = document.createElement('div');
+        left.className = 'flex items-center gap-2 truncate pr-2';
+
+        const icon = document.createElement('span');
+        icon.className = 'material-symbols-outlined text-primary text-[16px]';
+        icon.textContent = 'description';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.className = 'truncate font-medium text-on-surface';
+        nameSpan.textContent = f.name || 'file';
+
+        const sizeSpan = document.createElement('span');
+        sizeSpan.className = 'text-[10px] text-secondary font-mono';
+        sizeSpan.textContent = `(${f.sizeMb} MB)`;
+
+        left.appendChild(icon);
+        left.appendChild(nameSpan);
+        left.appendChild(sizeSpan);
+
+        const dlBtn = document.createElement('button');
+        dlBtn.className = 'px-2.5 py-1 rounded-full bg-primary/10 text-primary hover:bg-primary hover:text-on-primary text-[11px] font-semibold shrink-0 transition-colors';
+        dlBtn.type = 'button';
+        dlBtn.textContent = 'Download';
+        dlBtn.onclick = () => downloadPcFile(f.name);
+
+        row.appendChild(left);
+        row.appendChild(dlBtn);
         list.appendChild(row);
       });
     };
@@ -2096,6 +2224,21 @@
         const conn = document.getElementById('ctrl-connection-status');
         if (conn) conn.textContent = `Online · ${stats.hostname}`;
       }
+      if (stats.audio) {
+        const slider = document.getElementById('volume-slider');
+        const indicator = document.getElementById('vol-indicator');
+        const muteText = document.getElementById('mute-text');
+        const muteIcon = document.getElementById('mute-icon');
+        if (typeof stats.audio.volumePct === 'number') {
+          if (slider) slider.value = stats.audio.volumePct;
+          if (indicator) indicator.textContent = stats.audio.volumePct + '%';
+        }
+        if (typeof stats.audio.isMuted === 'boolean') {
+          isAudioMuted = stats.audio.isMuted;
+          if (muteText) muteText.textContent = isAudioMuted ? 'Muted' : 'Sound Active';
+          if (muteIcon) muteIcon.textContent = isAudioMuted ? 'volume_off' : 'volume_up';
+        }
+      }
       if (stats.memory) {
         const loadPill = document.querySelector('#tab-terminal .grid > div:nth-child(2) span.font-mono');
         if (loadPill) loadPill.textContent = `${stats.memory.usedPct}`;
@@ -2103,24 +2246,53 @@
       }
     };
 
-    window.onConnectionState = function(connected) {
+    let wasDesktopConnected = false;
+    window.onConnectionState = function(relayConnected, desktopConnected) {
       const dot = document.getElementById('status-dot');
       const text = document.getElementById('status-text');
-      if (connected) {
-        if (dot) dot.className = 'w-2 h-2 rounded-full bg-primary animate-pulse';
+      const ctrlStatus = document.getElementById('ctrl-connection-status');
+      const authTitle = document.getElementById('auth-host-title');
+      const isBothOnline = Boolean(relayConnected && desktopConnected);
+
+      if (isBothOnline) {
+        if (dot) dot.className = 'w-2 h-2 rounded-full bg-emerald-500 animate-pulse';
         if (text) text.textContent = 'Bridge · Online';
-        refreshSystemStats();
-        fetchActiveApps();
+        if (ctrlStatus && ctrlStatus.textContent.includes('Offline')) {
+          ctrlStatus.textContent = 'Online · Desktop Connected';
+        }
+        // Only trigger full stats + apps refresh once on reconnect transition (not every 4s poll!)
+        if (!wasDesktopConnected) {
+          wasDesktopConnected = true;
+          refreshSystemStats();
+          if (window.Android && window.Android.checkSentryStatus) {
+            window.Android.checkSentryStatus();
+          }
+          const activeTab = document.querySelector('.tab-content.active')?.id;
+          if (activeTab === 'tab-apps') {
+            fetchActiveApps();
+          }
+        }
+      } else if (relayConnected) {
+        wasDesktopConnected = false;
+        if (dot) dot.className = 'w-2 h-2 rounded-full bg-amber-500 animate-pulse';
+        if (text) text.textContent = 'Relay On · PC Offline';
+        if (ctrlStatus) ctrlStatus.textContent = 'Relay Online · Laptop Offline';
+        if (authTitle) authTitle.textContent = 'Waiting for Laptop Companion...';
       } else {
+        wasDesktopConnected = false;
         if (dot) dot.className = 'w-2 h-2 rounded-full bg-error';
         if (text) text.textContent = 'Bridge · Offline';
+        if (ctrlStatus) ctrlStatus.textContent = 'Offline · Tap status pill to reconnect';
       }
     };
 
     function syncConnectionState() {
       if (window.Android && typeof window.Android.isConnected === 'function') {
-        const isConn = window.Android.isConnected();
-        window.onConnectionState(isConn);
+        const isRelay = window.Android.isConnected();
+        const isDesktop = typeof window.Android.isDesktopConnected === 'function'
+          ? window.Android.isDesktopConnected()
+          : false;
+        window.onConnectionState(isRelay, isDesktop);
       }
     }
 

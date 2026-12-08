@@ -14,13 +14,14 @@ import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class BridgeClient {
 
     private static final String TAG = "BridgeClient";
 
     public interface BridgeEventListener {
-        void onConnectionStateChanged(boolean isConnected);
+        void onConnectionStateChanged(boolean isRelayConnected, boolean isDesktopConnected);
         void onApprovalRequest(ApprovalItem item);
         void onApprovalExpired(String rid);
         void onAppsListReceived(List<AppItem> apps);
@@ -32,6 +33,7 @@ public class BridgeClient {
         void onPcFilesListReceived(JSONArray files);
         void onFileDownloadedFromPc(String filename, byte[] fileBytes);
         void onActionSuccess(String message);
+        void onActionError(String errorMessage);
         void onSentryAlert(JSONObject alertData);
         void onCamPeekReceived(byte[] imageBytes);
         void onSentryStateChanged(boolean armed, String message);
@@ -41,30 +43,74 @@ public class BridgeClient {
     private final String peerDesktopId = "dev_laptop_01";
     private String relayHost = "gintama-remote-desktop.onrender.com";
 
-    private OkHttpClient httpClient;
-    private WebSocket webSocket;
-    private BridgeEventListener listener;
+    private final OkHttpClient httpClient;
+    private volatile WebSocket webSocket;
+    private final BridgeEventListener listener;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private boolean isConnected = false;
+
+    private volatile boolean isRelayConnected = false;
+    private volatile boolean isDesktopConnected = false;
+    private volatile boolean shouldReconnect = false;
+    private int reconnectAttempts = 0;
+    private final AtomicLong seqCounter = new AtomicLong(1);
+
+    private final Runnable reconnectRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (shouldReconnect && !isRelayConnected) {
+                Log.d(TAG, "Auto-reconnecting to Relay (attempt " + reconnectAttempts + ")...");
+                openSocket();
+            }
+        }
+    };
 
     public BridgeClient(BridgeEventListener listener) {
         this.listener = listener;
         this.httpClient = new OkHttpClient.Builder()
                 .readTimeout(0, TimeUnit.MILLISECONDS)
+                .connectTimeout(15, TimeUnit.SECONDS)
                 .pingInterval(20, TimeUnit.SECONDS)
                 .build();
     }
 
-    public void setRelayHost(String host) {
-        this.relayHost = host.trim();
+    public synchronized void setRelayHost(String host) {
+        this.relayHost = (host != null ? host.trim() : "gintama-remote-desktop.onrender.com");
+        if (this.relayHost.isEmpty()) {
+            this.relayHost = "gintama-remote-desktop.onrender.com";
+        }
     }
 
     public String getRelayHost() {
         return this.relayHost;
     }
 
-    public void connect() {
-        disconnect();
+    public synchronized void connect() {
+        shouldReconnect = true;
+        reconnectAttempts = 0;
+        mainHandler.removeCallbacks(reconnectRunnable);
+        openSocket();
+    }
+
+    public synchronized void reconnectIfNeeded() {
+        if (!isRelayConnected) {
+            shouldReconnect = true;
+            reconnectAttempts = 0;
+            mainHandler.removeCallbacks(reconnectRunnable);
+            openSocket();
+        }
+    }
+
+    private synchronized void openSocket() {
+        WebSocket oldSocket = this.webSocket;
+        this.webSocket = null;
+        this.isRelayConnected = false;
+        this.isDesktopConnected = false;
+
+        if (oldSocket != null) {
+            try {
+                oldSocket.close(1000, "Replacing connection");
+            } catch (Exception ignored) {}
+        }
 
         String clean = (relayHost != null ? relayHost.trim() : "");
         clean = clean.replaceAll("/+$", "");
@@ -93,16 +139,19 @@ public class BridgeClient {
         Log.d(TAG, "Connecting to: " + url);
 
         Request request = new Request.Builder().url(url).build();
-        webSocket = httpClient.newWebSocket(request, new WebSocketListener() {
+        WebSocket newSocket = httpClient.newWebSocket(request, new WebSocketListener() {
             @Override
             public void onOpen(WebSocket ws, Response response) {
+                if (ws != BridgeClient.this.webSocket) return;
                 Log.d(TAG, "Connected to Relay!");
-                isConnected = true;
-                mainHandler.post(() -> listener.onConnectionStateChanged(true));
+                isRelayConnected = true;
+                reconnectAttempts = 0;
+                mainHandler.post(() -> listener.onConnectionStateChanged(true, isDesktopConnected));
             }
 
             @Override
             public void onMessage(WebSocket ws, String text) {
+                if (ws != BridgeClient.this.webSocket) return;
                 handleMessage(text);
             }
 
@@ -113,35 +162,85 @@ public class BridgeClient {
 
             @Override
             public void onClosed(WebSocket ws, int code, String reason) {
-                isConnected = false;
-                mainHandler.post(() -> listener.onConnectionStateChanged(false));
+                if (ws != BridgeClient.this.webSocket) return;
+                Log.d(TAG, "WebSocket closed (" + code + "): " + reason);
+                isRelayConnected = false;
+                isDesktopConnected = false;
+                mainHandler.post(() -> listener.onConnectionStateChanged(false, false));
+                if (shouldReconnect && code != 4002) {
+                    scheduleReconnect();
+                }
             }
 
             @Override
             public void onFailure(WebSocket ws, Throwable t, Response response) {
-                Log.e(TAG, "WebSocket failure: " + t.getMessage());
-                isConnected = false;
-                mainHandler.post(() -> listener.onConnectionStateChanged(false));
+                if (ws != BridgeClient.this.webSocket) return;
+                Log.e(TAG, "WebSocket failure: " + (t != null ? t.getMessage() : "unknown"));
+                isRelayConnected = false;
+                isDesktopConnected = false;
+                mainHandler.post(() -> listener.onConnectionStateChanged(false, false));
+                if (shouldReconnect) {
+                    scheduleReconnect();
+                }
             }
         });
+        this.webSocket = newSocket;
     }
 
-    public void disconnect() {
-        if (webSocket != null) {
-            webSocket.close(1000, "Normal closure");
-            webSocket = null;
+    private void scheduleReconnect() {
+        mainHandler.removeCallbacks(reconnectRunnable);
+        long delayMs = Math.min(30000L, (long) (1500 * Math.pow(1.6, Math.min(reconnectAttempts, 6))));
+        reconnectAttempts++;
+        Log.d(TAG, "Scheduling relay reconnect in " + delayMs + "ms");
+        mainHandler.postDelayed(reconnectRunnable, delayMs);
+    }
+
+    public synchronized void disconnect() {
+        shouldReconnect = false;
+        mainHandler.removeCallbacks(reconnectRunnable);
+        WebSocket oldSocket = this.webSocket;
+        this.webSocket = null;
+        this.isRelayConnected = false;
+        this.isDesktopConnected = false;
+        if (oldSocket != null) {
+            try {
+                oldSocket.close(1000, "Normal closure");
+            } catch (Exception ignored) {}
         }
-        isConnected = false;
     }
 
     public boolean isConnected() {
-        return isConnected;
+        return isRelayConnected;
+    }
+
+    public boolean isDesktopConnected() {
+        return isRelayConnected && isDesktopConnected;
     }
 
     private void handleMessage(String rawJson) {
         try {
             JSONObject envelope = new JSONObject(rawJson);
+
+            // Handle Relay presence notifications
+            String envClass = envelope.optString("class", "");
+            if ("presence".equals(envClass)) {
+                String device = envelope.optString("device", "");
+                if (peerDesktopId.equals(device)) {
+                    boolean nowOnline = "online".equals(envelope.optString("status", ""));
+                    isDesktopConnected = nowOnline;
+                    Log.d(TAG, "Peer laptop (" + device + ") is now: " + (nowOnline ? "ONLINE" : "OFFLINE"));
+                    mainHandler.post(() -> listener.onConnectionStateChanged(isRelayConnected, isDesktopConnected));
+                }
+                return;
+            }
+
             if (!envelope.has("payload")) return;
+
+            // Any payload from laptop confirms laptop is online
+            if (peerDesktopId.equals(envelope.optString("from", "")) && !isDesktopConnected) {
+                isDesktopConnected = true;
+                mainHandler.post(() -> listener.onConnectionStateChanged(isRelayConnected, true));
+            }
 
             JSONObject payload = envelope.getJSONObject("payload");
             String type = payload.optString("t", "");
@@ -182,6 +281,21 @@ public class BridgeClient {
             } else if ("action.result".equals(type)) {
                 JSONObject body = payload.optJSONObject("body");
                 if (body != null) {
+                    boolean ok = body.optBoolean("ok", true);
+                    if (!ok || body.has("error")) {
+                        String errMsg = body.optString("error", "Action failed on PC");
+                        if (body.has("armed")) {
+                            boolean armed = body.optBoolean("armed", false);
+                            mainHandler.post(() -> listener.onSentryStateChanged(armed, errMsg));
+                        }
+                        if (body.has("fileName")) {
+                            String name = body.optString("fileName", "file");
+                            mainHandler.post(() -> listener.onFileTransferComplete(name, false, errMsg));
+                        }
+                        mainHandler.post(() -> listener.onActionError(errMsg));
+                        return;
+                    }
+
                     if (body.has("text") && !body.has("stats")) {
                         String clipText = body.getString("text");
                         mainHandler.post(() -> listener.onClipboardReceived(clipText));
@@ -222,6 +336,14 @@ public class BridgeClient {
                             listener.onSystemStatsReceived(sb.toString());
                             listener.onSystemStatsData(s);
                         });
+                    } else if (body.has("volumePct")) {
+                        // Direct get_volume result forwarded cleanly via stats callback
+                        JSONObject wrap = new JSONObject();
+                        JSONObject audio = new JSONObject();
+                        audio.put("volumePct", body.optInt("volumePct", 65));
+                        audio.put("isMuted", body.optBoolean("isMuted", false));
+                        wrap.put("audio", audio);
+                        mainHandler.post(() -> listener.onSystemStatsData(wrap));
                     } else if (body.has("imageBase64")) {
                         String b64 = body.getString("imageBase64");
                         byte[] imageBytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
@@ -237,9 +359,6 @@ public class BridgeClient {
                         String name = body.optString("fileName", "file");
                         String msg = body.optString("message", "File saved on PC");
                         mainHandler.post(() -> listener.onFileTransferComplete(name, true, msg));
-                    } else if (body.has("message")) {
-                        String msg = body.getString("message");
-                        mainHandler.post(() -> listener.onActionSuccess(msg));
                     } else if (body.has("camBase64")) {
                         String b64 = body.getString("camBase64");
                         byte[] imageBytes = android.util.Base64.decode(b64, android.util.Base64.DEFAULT);
@@ -248,6 +367,9 @@ public class BridgeClient {
                         boolean armed = body.optBoolean("armed", false);
                         String msg = body.optString("message", armed ? "Sentry Armed" : "Sentry Disarmed");
                         mainHandler.post(() -> listener.onSentryStateChanged(armed, msg));
+                    } else if (body.has("message")) {
+                        String msg = body.getString("message");
+                        mainHandler.post(() -> listener.onActionSuccess(msg));
                     }
                 }
             }
@@ -256,15 +378,19 @@ public class BridgeClient {
         }
     }
 
-    public void sendDecision(String rid, String decision) {
-        if (!isConnected || webSocket == null) return;
+    public boolean sendDecision(String rid, String decision) {
+        WebSocket ws = this.webSocket;
+        if (!isRelayConnected || ws == null) {
+            mainHandler.post(() -> listener.onActionError("Relay offline — cannot send decision"));
+            return false;
+        }
         try {
             JSONObject envelope = new JSONObject();
             envelope.put("v", 1);
             envelope.put("msg_id", "dec_" + System.currentTimeMillis());
             envelope.put("from", deviceId);
             envelope.put("to", peerDesktopId);
-            envelope.put("seq", 1);
+            envelope.put("seq", seqCounter.incrementAndGet());
             envelope.put("class", "interactive");
 
             JSONObject payload = new JSONObject();
@@ -277,26 +403,32 @@ public class BridgeClient {
             payload.put("body", body);
 
             envelope.put("payload", payload);
-            webSocket.send(envelope.toString());
+            return ws.send(envelope.toString());
         } catch (Exception e) {
             Log.e(TAG, "Failed to send decision: " + e.getMessage());
+            return false;
         }
     }
 
-    public void requestAction(String actionName, JSONObject args) {
-        if (!isConnected || webSocket == null) return;
+    public boolean requestAction(String actionName, JSONObject args) {
+        WebSocket ws = this.webSocket;
+        if (!isRelayConnected || ws == null) {
+            mainHandler.post(() -> listener.onActionError("Relay offline — reconnect required"));
+            return false;
+        }
         try {
             JSONObject envelope = new JSONObject();
             envelope.put("v", 1);
             envelope.put("msg_id", "act_" + System.currentTimeMillis());
             envelope.put("from", deviceId);
             envelope.put("to", peerDesktopId);
-            envelope.put("seq", 1);
+            envelope.put("seq", seqCounter.incrementAndGet());
             envelope.put("class", "interactive");
+            envelope.put("ttl_s", 120);
 
             JSONObject payload = new JSONObject();
             payload.put("t", "action.request");
-            payload.put("rid", "act_" + System.currentTimeMillis());
+            payload.put("rid", "act_" + System.currentTimeMillis() + "_" + seqCounter.get());
 
             JSONObject body = new JSONObject();
             body.put("action", actionName);
@@ -304,9 +436,11 @@ public class BridgeClient {
             payload.put("body", body);
 
             envelope.put("payload", payload);
-            webSocket.send(envelope.toString());
+            return ws.send(envelope.toString());
         } catch (Exception e) {
             Log.e(TAG, "Failed to send action: " + e.getMessage());
+            mainHandler.post(() -> listener.onActionError("Send failed: " + e.getMessage()));
+            return false;
         }
     }
 
@@ -349,6 +483,10 @@ public class BridgeClient {
 
     public void fetchSystemStats() {
         requestAction("system_stats", new JSONObject());
+    }
+
+    public void fetchVolumeState() {
+        requestAction("get_volume", new JSONObject());
     }
 
     public void fetchRunningApps() {
@@ -400,13 +538,15 @@ public class BridgeClient {
         } catch (Exception ignored) {}
     }
 
-    public void sendFileToLaptop(String filename, String base64Data) {
+    public boolean sendFileToLaptop(String filename, String base64Data) {
         try {
             JSONObject args = new JSONObject();
             args.put("name", filename);
             args.put("base64", base64Data);
-            requestAction("save_file", args);
-        } catch (Exception ignored) {}
+            return requestAction("save_file", args);
+        } catch (Exception e) {
+            return false;
+        }
     }
 
     public void fetchPcFiles() {
@@ -441,4 +581,3 @@ public class BridgeClient {
         requestAction("sentry_status", new JSONObject());
     }
 }
-

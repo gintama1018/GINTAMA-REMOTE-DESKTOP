@@ -7,16 +7,27 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
+import android.media.MediaScannerConnection;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Environment;
 import android.os.IBinder;
+import android.provider.MediaStore;
 import android.util.Log;
+import android.webkit.MimeTypeMap;
 import android.widget.Toast;
 import androidx.core.app.NotificationCompat;
+import androidx.core.content.FileProvider;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
@@ -24,11 +35,6 @@ import java.io.File;
 import java.io.FileOutputStream;
 import java.io.OutputStream;
 import java.util.List;
-import android.content.ContentResolver;
-import android.content.ContentValues;
-import android.media.MediaScannerConnection;
-import android.net.Uri;
-import android.provider.MediaStore;
 
 public class BridgeService extends Service implements BridgeClient.BridgeEventListener {
 
@@ -36,14 +42,24 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
     public static final String CHANNEL_SERVICE_ID = "bridge_foreground_service";
     public static final String CHANNEL_CLIPBOARD_ID = "bridge_clipboard_channel";
     public static final int SERVICE_NOTIFICATION_ID = 9001;
+    public static final int CLIPBOARD_NOTIFICATION_ID = 8888;
 
-    private static BridgeService instance;
+    private static volatile BridgeService instance;
+    private static volatile ServiceCallback pendingCallback;
+
     private BridgeClient bridgeClient;
     private String pendingClipboardText = null;
+    private ApprovalItem pendingApprovalItem = null;
+    private JSONObject pendingSentryAlert = null;
     private boolean isActivityVisible = false;
+    private boolean lastIsRelayConnected = false;
+    private boolean lastIsDesktopConnected = false;
+
+    private ConnectivityManager connectivityManager;
+    private ConnectivityManager.NetworkCallback networkCallback;
 
     public interface ServiceCallback {
-        void onConnectionStateChanged(boolean isConnected);
+        void onConnectionStateChanged(boolean isRelayConnected, boolean isDesktopConnected);
         void onApprovalRequest(ApprovalItem item);
         void onApprovalExpired(String rid);
         void onAppsListReceived(List<AppItem> apps);
@@ -55,6 +71,7 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         void onPcFilesListReceived(JSONArray files);
         void onFileDownloadedFromPc(String filename, byte[] fileBytes);
         void onActionSuccess(String message);
+        void onActionError(String errorMessage);
         void onSentryAlert(JSONObject alertData);
         void onCamPeekReceived(byte[] imageBytes);
         void onSentryStateChanged(boolean armed, String message);
@@ -66,12 +83,32 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         return instance;
     }
 
+    public static void setPendingCallback(ServiceCallback callback) {
+        pendingCallback = callback;
+        BridgeService svc = instance;
+        if (svc != null && callback != null) {
+            svc.setActivityCallback(callback);
+        }
+    }
+
     public BridgeClient getBridgeClient() {
         return bridgeClient;
     }
 
-    public void setActivityCallback(ServiceCallback callback) {
+    public synchronized void setActivityCallback(ServiceCallback callback) {
         this.activityCallback = callback;
+        if (callback == pendingCallback) {
+            pendingCallback = null;
+        }
+    }
+
+    public synchronized void clearActivityCallback(ServiceCallback callback) {
+        if (this.activityCallback == callback) {
+            this.activityCallback = null;
+        }
+        if (pendingCallback == callback) {
+            pendingCallback = null;
+        }
     }
 
     public void setActivityVisible(boolean visible) {
@@ -86,10 +123,39 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         return pendingClipboardText;
     }
 
+    public ApprovalItem consumePendingApproval() {
+        ApprovalItem item = pendingApprovalItem;
+        pendingApprovalItem = null;
+        return item;
+    }
+
+    public void clearPendingApproval(String rid) {
+        if (pendingApprovalItem != null && rid != null && rid.equals(pendingApprovalItem.rid)) {
+            pendingApprovalItem = null;
+        }
+    }
+
+    public JSONObject consumePendingSentryAlert() {
+        JSONObject alert = pendingSentryAlert;
+        pendingSentryAlert = null;
+        return alert;
+    }
+
+    public boolean isRelayConnected() {
+        return bridgeClient != null && bridgeClient.isConnected();
+    }
+
+    public boolean isDesktopConnected() {
+        return bridgeClient != null && bridgeClient.isDesktopConnected();
+    }
+
     @Override
     public void onCreate() {
         super.onCreate();
         instance = this;
+        if (pendingCallback != null) {
+            this.activityCallback = pendingCallback;
+        }
 
         try {
             createChannels();
@@ -114,6 +180,37 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         } catch (Throwable t) {
             Log.e(TAG, "BridgeClient init error: " + t.getMessage(), t);
         }
+
+        registerNetworkWatcher();
+    }
+
+    private void registerNetworkWatcher() {
+        try {
+            connectivityManager = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
+            if (connectivityManager == null) return;
+
+            NetworkRequest req = new NetworkRequest.Builder()
+                    .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                    .build();
+
+            networkCallback = new ConnectivityManager.NetworkCallback() {
+                @Override
+                public void onAvailable(Network network) {
+                    Log.d(TAG, "Network available -> checking relay connection");
+                    if (bridgeClient != null) {
+                        bridgeClient.reconnectIfNeeded();
+                    }
+                }
+
+                @Override
+                public void onLost(Network network) {
+                    Log.d(TAG, "Network lost");
+                }
+            };
+            connectivityManager.registerNetworkCallback(req, networkCallback);
+        } catch (Throwable t) {
+            Log.e(TAG, "Failed to register network callback: " + t.getMessage());
+        }
     }
 
     @Override
@@ -132,6 +229,8 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
                     copyToSystemClipboard(text);
                     Toast.makeText(this, "📋 Copied to Phone Clipboard!", Toast.LENGTH_SHORT).show();
                 }
+                NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+                if (nm != null) nm.cancel(CLIPBOARD_NOTIFICATION_ID);
             }
         }
         return START_STICKY;
@@ -219,7 +318,7 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
             copyIntent.setAction("ACTION_COPY_CLIPBOARD");
             copyIntent.putExtra("text", text);
             PendingIntent copyPi = PendingIntent.getService(
-                    this, (int) (System.currentTimeMillis() & 0xfffffff), copyIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+                    this, CLIPBOARD_NOTIFICATION_ID, copyIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
             );
 
             Intent openIntent = new Intent(this, MainActivity.class);
@@ -242,22 +341,33 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
 
             NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) {
-                nm.notify(8888, b.build());
+                nm.notify(CLIPBOARD_NOTIFICATION_ID, b.build());
             }
         } catch (Throwable ignored) {}
     }
 
     // BridgeEventListener Callbacks
     @Override
-    public void onConnectionStateChanged(boolean isConnected) {
-        updateServiceNotification(isConnected ? "Connected to Laptop (dev_laptop_01)" : "Waiting for Relay connection...");
+    public void onConnectionStateChanged(boolean isRelayConnected, boolean isDesktopConnected) {
+        this.lastIsRelayConnected = isRelayConnected;
+        this.lastIsDesktopConnected = isDesktopConnected;
+        String statusText;
+        if (isRelayConnected && isDesktopConnected) {
+            statusText = "Connected to Laptop (dev_laptop_01)";
+        } else if (isRelayConnected) {
+            statusText = "Relay Online • Waiting for Laptop";
+        } else {
+            statusText = "Reconnecting to Relay...";
+        }
+        updateServiceNotification(statusText);
         if (activityCallback != null) {
-            activityCallback.onConnectionStateChanged(isConnected);
+            activityCallback.onConnectionStateChanged(isRelayConnected, isDesktopConnected);
         }
     }
 
     @Override
     public void onApprovalRequest(ApprovalItem item) {
+        this.pendingApprovalItem = item;
         NotificationHelper.showApprovalNotification(this, item);
         if (activityCallback != null) {
             activityCallback.onApprovalRequest(item);
@@ -266,6 +376,7 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
 
     @Override
     public void onApprovalExpired(String rid) {
+        clearPendingApproval(rid);
         NotificationHelper.cancelNotification(this, rid);
         if (activityCallback != null) {
             activityCallback.onApprovalExpired(rid);
@@ -318,7 +429,7 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
 
     @Override
     public void onFileTransferComplete(String filename, boolean success, String message) {
-        Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, (success ? "✅ " : "❌ ") + message, Toast.LENGTH_SHORT).show();
         if (activityCallback != null) {
             activityCallback.onFileTransferComplete(filename, success, message);
         }
@@ -331,16 +442,33 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         }
     }
 
+    private String resolveMimeType(String filename) {
+        String mimeType = "application/octet-stream";
+        int idx = filename.lastIndexOf('.');
+        if (idx >= 0) {
+            String ext = filename.substring(idx + 1).toLowerCase();
+            if ("apk".equals(ext)) return "application/vnd.android.package-archive";
+            String found = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext);
+            if (found != null) mimeType = found;
+        }
+        return mimeType;
+    }
+
     @Override
     public void onFileDownloadedFromPc(String filename, byte[] fileBytes) {
-        File savedFile = null;
-        try {
-            // 1. Try modern MediaStore on Android 10+ (Q+)
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        Uri openUri = null;
+        String mimeType = resolveMimeType(filename);
+
+        // On Android 10+ (Q+), write once cleanly into public Downloads/BridgeRemote via MediaStore
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
                 ContentResolver resolver = getContentResolver();
                 ContentValues values = new ContentValues();
                 values.put(MediaStore.Downloads.DISPLAY_NAME, filename);
+                values.put(MediaStore.Downloads.MIME_TYPE, mimeType);
                 values.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/BridgeRemote");
+                values.put(MediaStore.Downloads.IS_PENDING, 1);
+
                 Uri uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
                 if (uri != null) {
                     try (OutputStream os = resolver.openOutputStream(uri)) {
@@ -349,42 +477,46 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
                             os.flush();
                         }
                     }
+                    values.clear();
+                    values.put(MediaStore.Downloads.IS_PENDING, 0);
+                    resolver.update(uri, values, null, null);
+                    openUri = uri;
                 }
+            } catch (Exception e) {
+                Log.e(TAG, "MediaStore save failed: " + e.getMessage());
+                openUri = null;
             }
-        } catch (Exception e) {
-            Log.e(TAG, "MediaStore save failed: " + e.getMessage());
         }
 
-        // 2. Also save to app storage or public downloads folder for direct File reference
-        try {
-            File downloadDir = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BridgeRemote");
-            if (!downloadDir.exists()) downloadDir.mkdirs();
-            savedFile = new File(downloadDir, filename);
-            try (FileOutputStream fos = new FileOutputStream(savedFile)) {
-                fos.write(fileBytes);
-                fos.flush();
-            }
-        } catch (Exception e) {
+        // Legacy Android (<10) OR MediaStore fallback: save via File + FileProvider
+        if (openUri == null) {
+            File savedFile = null;
             try {
-                File extDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS);
-                savedFile = new File(extDir, filename);
-                try (FileOutputStream fos = new FileOutputStream(savedFile)) {
-                    fos.write(fileBytes);
-                    fos.flush();
+                File baseDir = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
+                        ? getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                        : new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "BridgeRemote");
+                if (baseDir != null) {
+                    if (!baseDir.exists()) baseDir.mkdirs();
+                    savedFile = new File(baseDir, filename);
+                    try (FileOutputStream fos = new FileOutputStream(savedFile)) {
+                        fos.write(fileBytes);
+                        fos.flush();
+                    }
+                    MediaScannerConnection.scanFile(this, new String[]{savedFile.getAbsolutePath()}, new String[]{mimeType}, null);
+                    openUri = FileProvider.getUriForFile(this, getPackageName() + ".fileprovider", savedFile);
                 }
-            } catch (Exception ex) {
-                Log.e(TAG, "Fallback save failed: " + ex.getMessage());
+            } catch (Exception e) {
+                Log.e(TAG, "Fallback file save failed: " + e.getMessage());
             }
         }
 
-        if (savedFile != null && savedFile.exists()) {
-            MediaScannerConnection.scanFile(this, new String[]{savedFile.getAbsolutePath()}, null, null);
+        NotificationHelper.showFileReceivedNotification(this, filename, openUri, fileBytes.length);
+
+        if (openUri != null) {
+            Toast.makeText(this, "📥 Saved " + filename + " to Downloads/BridgeRemote", Toast.LENGTH_LONG).show();
+        } else {
+            Toast.makeText(this, "Failed to save " + filename + " to storage", Toast.LENGTH_LONG).show();
         }
-
-        // 3. Show Heads-Up Notification with Tap-to-Open action
-        NotificationHelper.showFileReceivedNotification(this, filename, savedFile, fileBytes.length);
-
-        Toast.makeText(this, "📥 Saved " + filename + " to Downloads", Toast.LENGTH_LONG).show();
 
         if (activityCallback != null) {
             activityCallback.onFileDownloadedFromPc(filename, fileBytes);
@@ -399,7 +531,16 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
     }
 
     @Override
+    public void onActionError(String errorMessage) {
+        Toast.makeText(this, "⚠️ " + errorMessage, Toast.LENGTH_SHORT).show();
+        if (activityCallback != null) {
+            activityCallback.onActionError(errorMessage);
+        }
+    }
+
+    @Override
     public void onSentryAlert(JSONObject alertData) {
+        this.pendingSentryAlert = alertData;
         try {
             android.os.Vibrator v = (android.os.Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
             if (v != null) {
@@ -438,6 +579,12 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
 
     @Override
     public void onDestroy() {
+        try {
+            if (connectivityManager != null && networkCallback != null) {
+                connectivityManager.unregisterNetworkCallback(networkCallback);
+            }
+        } catch (Throwable ignored) {}
+
         if (bridgeClient != null) {
             bridgeClient.disconnect();
         }

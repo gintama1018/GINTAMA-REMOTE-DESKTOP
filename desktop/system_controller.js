@@ -1,10 +1,12 @@
-const { exec, execSync, spawn } = require('child_process');
+const { exec, execFile, spawn } = require('child_process');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
 
-const VOL_BIN = `"${path.join(__dirname, 'volume_control.exe')}"`;
+const VOL_BIN_PATH = path.join(__dirname, 'volume_control.exe');
+const VOL_BIN = `"${VOL_BIN_PATH}"`;
 const NATIVE_BIN = path.join(__dirname, 'bridge_native.exe');
+const PYTHON_EXE = fs.existsSync('C:\\Python313\\python.exe') ? 'C:\\Python313\\python.exe' : 'python';
 
 /**
  * Windows Native System Controller
@@ -89,25 +91,50 @@ function closeApp(pid, force = false) {
   });
 }
 
-// 4. Get System Status & Battery Info
-function getSystemStats() {
+// 4. Get System Status, Battery & Volume Info
+function getVolumeState() {
   return new Promise((resolve) => {
+    if (!fs.existsSync(VOL_BIN_PATH)) {
+      return resolve({ ok: false, volumePct: null, isMuted: false });
+    }
+    execFile(VOL_BIN_PATH, ['get'], { timeout: 3000 }, (error, stdout) => {
+      if (error || !stdout) {
+        return resolve({ ok: false, volumePct: null, isMuted: false });
+      }
+      const matchVol = stdout.match(/VOLUME:(\d+)/);
+      const matchMute = stdout.match(/MUTE:(ON|OFF)/);
+      resolve({
+        ok: true,
+        volumePct: matchVol ? parseInt(matchVol[1], 10) : null,
+        isMuted: matchMute ? matchMute[1] === 'ON' : false
+      });
+    });
+  });
+}
+
+function getSystemStats() {
+  return new Promise(async (resolve) => {
     const totalMem = Math.round(os.totalmem() / (1024 * 1024));
     const freeMem = Math.round(os.freemem() / (1024 * 1024));
     const usedMem = totalMem - freeMem;
     const memPct = Math.round((usedMem / totalMem) * 100);
 
-    // Query battery on Windows
+    const volInfo = await getVolumeState();
+
+    // Query battery on Windows (handles single battery, dual battery array, or AC desktop)
     const psCmd = `Get-CimInstance -ClassName Win32_Battery | Select-Object EstimatedChargeRemaining, BatteryStatus | ConvertTo-Json -Compress`;
-    exec(`powershell -NoProfile -Command "${psCmd}"`, (error, stdout) => {
+    execFile('powershell', ['-NoProfile', '-Command', psCmd], { timeout: 4000 }, (error, stdout) => {
       let battery = null;
-      if (!error && stdout.trim()) {
+      if (!error && stdout && stdout.trim()) {
         try {
-          const b = JSON.parse(stdout.trim());
-          battery = {
-            percentage: b.EstimatedChargeRemaining,
-            isCharging: b.BatteryStatus === 2 || b.BatteryStatus === 6 // Charging / discharging codes
-          };
+          let b = JSON.parse(stdout.trim());
+          if (Array.isArray(b)) b = b[0];
+          if (b && typeof b.EstimatedChargeRemaining !== 'undefined') {
+            battery = {
+              percentage: b.EstimatedChargeRemaining,
+              isCharging: b.BatteryStatus === 2 || b.BatteryStatus === 6
+            };
+          }
         } catch {}
       }
 
@@ -123,7 +150,8 @@ function getSystemStats() {
             usedPct: memPct
           },
           cpuCount: os.cpus().length,
-          battery: battery || { percentage: 100, isCharging: true }
+          battery: battery || { percentage: 100, isCharging: true },
+          audio: volInfo.ok ? { volumePct: volInfo.volumePct, isMuted: volInfo.isMuted } : null
         }
       });
     });
@@ -183,11 +211,11 @@ function fallbackPowershellScreenshot(resolve) {
   });
 }
 
-// 5b. Get PC Clipboard
+// 5b. Get PC Clipboard (Direct execFile avoids shell spawn every 1.2s)
 function getClipboard() {
   return new Promise((resolve) => {
     if (fs.existsSync(NATIVE_BIN)) {
-      exec(`"${NATIVE_BIN}" get-clipboard`, { maxBuffer: 5 * 1024 * 1024 }, (error, stdout) => {
+      execFile(NATIVE_BIN, ['get-clipboard'], { maxBuffer: 5 * 1024 * 1024, encoding: 'utf8', timeout: 3000 }, (error, stdout) => {
         if (!error) {
           return resolve({ ok: true, text: stdout });
         }
@@ -300,23 +328,28 @@ function setVolume(percent) {
 }
 
 // 11. Unlock Workstation / Wake & Type PIN
+function escapeSendKeys(str) {
+  return String(str || '').replace(/([+^%~(){}\[\]])/g, '{$1}');
+}
+
 function unlockWorkstation(pin) {
   return new Promise((resolve) => {
     wakeDisplay().catch(() => {});
-    const cleanPin = (pin || '').replace(/"/g, '`"');
-    const psScript = `
-      Add-Type -AssemblyName System.Windows.Forms;
-      [System.Windows.Forms.SendKeys]::SendWait("{ESC}");
-      Start-Sleep -Milliseconds 300;
-      [System.Windows.Forms.SendKeys]::SendWait(" ");
-      Start-Sleep -Milliseconds 300;
-      if ("${cleanPin}") {
-        [System.Windows.Forms.SendKeys]::SendWait("${cleanPin}");
-        Start-Sleep -Milliseconds 200;
-        [System.Windows.Forms.SendKeys]::SendWait("{ENTER}");
-      }
-    `;
-    exec(`powershell -NoProfile -Command "${psScript.replace(/\r?\n/g, ' ')}"`, (error) => {
+    const sendKeysPin = escapeSendKeys(pin).replace(/'/g, "''");
+    const psScript = [
+      'Add-Type -AssemblyName System.Windows.Forms;',
+      '[System.Windows.Forms.SendKeys]::SendWait("{ESC}");',
+      'Start-Sleep -Milliseconds 300;',
+      '[System.Windows.Forms.SendKeys]::SendWait(" ");',
+      'Start-Sleep -Milliseconds 300;',
+      `$p = '${sendKeysPin}';`,
+      'if ($p.Length -gt 0) {',
+      '  [System.Windows.Forms.SendKeys]::SendWait($p);',
+      '  Start-Sleep -Milliseconds 200;',
+      '  [System.Windows.Forms.SendKeys]::SendWait("{ENTER}");',
+      '}'
+    ].join(' ');
+    execFile('powershell', ['-NoProfile', '-Command', psScript], { timeout: 6000 }, (error) => {
       resolve({ ok: !error, message: error ? error.message : 'Workstation unlock sequence dispatched' });
     });
   });
@@ -407,8 +440,8 @@ function getPcFile(name) {
       }
 
       const stat = fs.statSync(targetPath);
-      if (stat.size > 30 * 1024 * 1024) {
-        return resolve({ ok: false, error: 'File too large (> 30MB) for direct transfer' });
+      if (stat.size > 25 * 1024 * 1024) {
+        return resolve({ ok: false, error: 'File too large (> 25MB) for direct relay transfer' });
       }
 
       const buffer = fs.readFileSync(targetPath);
@@ -427,75 +460,173 @@ function getPcFile(name) {
 // 15. Sentry Guard & Stealth Cam Functions
 let sentryProcess = null;
 let sentryAlertCallback = null;
+let pendingPeekResolvers = [];
 
 function setSentryAlertCallback(cb) {
   sentryAlertCallback = cb;
 }
 
 function getStealthCamPeek() {
+  // If Sentry Guard is armed and holding camera 0, request frame via its stdin!
+  if (sentryProcess && !sentryProcess.killed && sentryProcess.stdin && sentryProcess.stdin.writable) {
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        const idx = pendingPeekResolvers.indexOf(wrappedResolve);
+        if (idx !== -1) pendingPeekResolvers.splice(idx, 1);
+        resolve({ ok: false, error: 'Stealth Cam frame request timed out' });
+      }, 8000);
+
+      function wrappedResolve(res) {
+        clearTimeout(timer);
+        resolve(res);
+      }
+
+      pendingPeekResolvers.push(wrappedResolve);
+      try {
+        sentryProcess.stdin.write('PEEK\n');
+      } catch (err) {
+        const idx = pendingPeekResolvers.indexOf(wrappedResolve);
+        if (idx !== -1) pendingPeekResolvers.splice(idx, 1);
+        clearTimeout(timer);
+        resolve({ ok: false, error: err.message });
+      }
+    });
+  }
+
+  // Otherwise spawn standalone one-shot stealth peek with timeout protection
   return new Promise((resolve) => {
-    const pythonExe = 'C:\\Python313\\python.exe';
     const scriptPath = path.join(__dirname, 'sentry_guard.py');
-    const cp = spawn(pythonExe, [scriptPath, 'peek'], { windowsHide: true });
+    const cp = spawn(PYTHON_EXE, [scriptPath, 'peek'], { windowsHide: true });
     let stdout = '';
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        try { cp.kill(); } catch {}
+        resolve({ ok: false, error: 'Webcam capture timed out' });
+      }
+    }, 10000);
+
     cp.stdout.on('data', d => { stdout += d; });
     cp.on('close', () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
       try {
-        const res = JSON.parse(stdout);
+        const lines = stdout.trim().split('\n');
+        const lastLine = lines[lines.length - 1];
+        const res = JSON.parse(lastLine);
         resolve(res);
       } catch (err) {
         resolve({ ok: false, error: 'Webcam capture failed' });
       }
     });
-    cp.on('error', err => resolve({ ok: false, error: err.message }));
+    cp.on('error', err => {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timer);
+        resolve({ ok: false, error: err.message });
+      }
+    });
   });
 }
 
 function startSentryGuard(threshold = 100) {
-  if (sentryProcess) {
-    return { ok: true, armed: true, message: 'Sentry Guard already active' };
+  if (sentryProcess && !sentryProcess.killed) {
+    return Promise.resolve({ ok: true, armed: true, message: 'Sentry Guard already active' });
   }
-  const pythonExe = 'C:\\Python313\\python.exe';
-  const scriptPath = path.join(__dirname, 'sentry_guard.py');
-  sentryProcess = spawn(pythonExe, [scriptPath, 'guard', String(threshold)], { windowsHide: true });
-  
-  let lineBuffer = '';
-  sentryProcess.stdout.on('data', chunk => {
-    lineBuffer += chunk.toString();
-    const lines = lineBuffer.split('\n');
-    lineBuffer = lines.pop();
-    for (const line of lines) {
-      if (!line.trim()) continue;
-      try {
-        const msg = JSON.parse(line.trim());
-        if (msg.event === 'trespassing_detected') {
-          console.log('[SentryGuard] 🚨 Trespassing detected! Auto-locking PC...');
-          lockScreen();
-          if (sentryAlertCallback) {
-            sentryAlertCallback(msg);
+
+  return new Promise((resolve) => {
+    const scriptPath = path.join(__dirname, 'sentry_guard.py');
+    const child = spawn(PYTHON_EXE, [scriptPath, 'guard', String(threshold)], { windowsHide: true });
+    sentryProcess = child;
+    let startupResolved = false;
+
+    const startupTimer = setTimeout(() => {
+      if (!startupResolved) {
+        startupResolved = true;
+        resolve({ ok: true, armed: true, message: 'Sentry Guard starting...' });
+      }
+    }, 12000);
+
+    let lineBuffer = '';
+    child.stdout.on('data', chunk => {
+      lineBuffer += chunk.toString();
+      const lines = lineBuffer.split('\n');
+      lineBuffer = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        try {
+          const msg = JSON.parse(line.trim());
+          if (msg.event === 'sentry_started') {
+            if (!startupResolved) {
+              startupResolved = true;
+              clearTimeout(startupTimer);
+              resolve({ ok: true, armed: true, message: msg.message || 'Sentry Guard armed & monitoring' });
+            }
+          } else if (msg.event === 'error') {
+            if (!startupResolved) {
+              startupResolved = true;
+              clearTimeout(startupTimer);
+              resolve({ ok: false, armed: false, error: msg.message || 'Sentry failed to start webcam' });
+            }
+          } else if (msg.event === 'peek_result') {
+            const nextResolve = pendingPeekResolvers.shift();
+            if (nextResolve) {
+              nextResolve(msg);
+            }
+          } else if (msg.event === 'trespassing_detected') {
+            console.log('[SentryGuard] 🚨 Trespassing detected! Auto-locking PC...');
+            lockScreen().catch(() => {});
+            if (sentryAlertCallback) {
+              sentryAlertCallback(msg);
+            }
           }
-        }
-      } catch {}
-    }
-  });
+        } catch {}
+      }
+    });
 
-  sentryProcess.on('close', () => {
-    sentryProcess = null;
-  });
+    child.on('close', () => {
+      if (sentryProcess === child) sentryProcess = null;
+      while (pendingPeekResolvers.length > 0) {
+        const fn = pendingPeekResolvers.shift();
+        fn({ ok: false, error: 'Sentry worker closed' });
+      }
+      if (!startupResolved) {
+        startupResolved = true;
+        clearTimeout(startupTimer);
+        resolve({ ok: false, armed: false, error: 'Sentry worker exited unexpectedly' });
+      }
+    });
 
-  return { ok: true, armed: true, message: 'Sentry Guard armed & monitoring' };
+    child.on('error', (err) => {
+      if (sentryProcess === child) sentryProcess = null;
+      if (!startupResolved) {
+        startupResolved = true;
+        clearTimeout(startupTimer);
+        resolve({ ok: false, armed: false, error: err.message });
+      }
+    });
+  });
 }
 
 function stopSentryGuard() {
   if (sentryProcess) {
-    try { sentryProcess.kill(); } catch {}
+    const proc = sentryProcess;
     sentryProcess = null;
+    try {
+      if (proc.stdin && proc.stdin.writable) proc.stdin.write('STOP\n');
+    } catch {}
+    setTimeout(() => {
+      try { if (!proc.killed) proc.kill(); } catch {}
+    }, 400);
   }
   return { ok: true, armed: false, message: 'Sentry Guard disarmed' };
 }
 
 function isSentryArmed() {
-  return Boolean(sentryProcess);
+  return Boolean(sentryProcess && !sentryProcess.killed);
 }
 
 module.exports = {
@@ -503,6 +634,7 @@ module.exports = {
   listRunningApps,
   closeApp,
   getSystemStats,
+  getVolumeState,
   takeScreenshot,
   getClipboard,
   setClipboard,
