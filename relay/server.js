@@ -27,8 +27,9 @@ const MAX_PAYLOAD_BYTES = 12 * 1024 * 1024;
 const MAX_STREAM_FRAME_BYTES = 1536 * 1024;
 const MAX_QUEUE_DEPTH = 40;
 const MAX_QUEUE_BYTES_PER_DEVICE = 4 * 1024 * 1024;
-const MAX_SOCKETS_PER_IP = 8;
-const MAX_FAILED_AUTH_PER_IP = 12;
+const MAX_SOCKETS_PER_IP = 12;
+const MAX_FAILED_AUTH_PER_IP = 30;
+const AUTH_FAILURE_WINDOW_MS = 2 * 60 * 1000;
 const AUTH_TIMEOUT_MS = 8000;
 const DEVICE_ID_RE = /^[a-zA-Z0-9_-]{3,64}$/;
 
@@ -116,9 +117,9 @@ function savePersistentState() {
       fs.renameSync(tmp, RELAY_STATE_FILE);
     } catch (renameErr) {
       if (renameErr && (renameErr.code === 'EPERM' || renameErr.code === 'EBUSY' || renameErr.code === 'EACCES')) {
-        try { fs.writeFileSync(RELAY_STATE_FILE, payloadStr, { mode: 0o600 }); } finally { try { fs.unlinkSync(tmp); } catch {} }
+        try { fs.writeFileSync(RELAY_STATE_FILE, payloadStr, { mode: 0o600 }); } finally { try { fs.unlinkSync(tmp); } catch { } }
       } else {
-        try { fs.unlinkSync(tmp); } catch {}
+        try { fs.unlinkSync(tmp); } catch { }
         throw renameErr;
       }
     }
@@ -172,7 +173,7 @@ function recordAuthFailure(ip) {
   const now = Date.now();
   const rec = ipAuthFailures.get(ip);
   if (!rec || now > rec.resetAt) {
-    ipAuthFailures.set(ip, { count: 1, resetAt: now + 10 * 60 * 1000 });
+    ipAuthFailures.set(ip, { count: 1, resetAt: now + AUTH_FAILURE_WINDOW_MS });
   } else {
     rec.count++;
   }
@@ -299,8 +300,8 @@ const wss = new WebSocketServer({
 function rejectUpgrade(socket, statusCode, statusText) {
   try {
     socket.write(`HTTP/1.1 ${statusCode} ${statusText}\r\nConnection: close\r\n\r\n`);
-  } catch {}
-  try { socket.destroy(); } catch {}
+  } catch { }
+  try { socket.destroy(); } catch { }
 }
 
 server.on('upgrade', (req, socket, head) => {
@@ -345,7 +346,8 @@ wss.on('connection', (ws, req, meta) => {
   const authTimer = setTimeout(() => {
     if (!ws.authenticated) {
       recordAuthFailure(clientIp);
-      try { ws.close(4003, 'Authentication timeout'); } catch {}
+      try { ws.close(4003, 'Authentication timeout'); } catch { }
+      setTimeout(() => { try { ws.terminate(); } catch { } }, 1500).unref();
     }
   }, AUTH_TIMEOUT_MS);
 
@@ -502,13 +504,14 @@ function handleAuthResponse(ws, rawJson, clientIp, authTimer) {
   }
 
   clearTimeout(authTimer);
+  ipAuthFailures.delete(clientIp);
   ws.authenticated = true;
   ws.deviceId = deviceId;
   ws.role = role;
 
   const existingSock = devices.get(deviceId);
   if (existingSock && existingSock.ws && existingSock.ws !== ws) {
-    try { existingSock.ws.close(4002, 'Newer connection opened'); } catch {}
+    try { existingSock.ws.close(4002, 'Newer connection opened'); } catch { }
   }
 
   devices.set(deviceId, { ws, role, ip: clientIp, lastSeen: Date.now() });
@@ -562,7 +565,7 @@ function handleControlMessage(ws, msg) {
     if (!chan && msg.t === 'pair.hello' && ws.role === 'phone') {
       const tRec = pairingTickets.get(ticket);
       if (tRec && !tRec.used && Date.now() <= tRec.expiresAt && tRec.desktopId === targetId
-          && (!tRec.redeemedPhoneId || tRec.redeemedPhoneId === fromId)) {
+        && (!tRec.redeemedPhoneId || tRec.redeemedPhoneId === fromId)) {
         tRec.redeemedPhoneId = fromId;
         chan = {
           desktopId: tRec.desktopId,
@@ -668,7 +671,7 @@ function handleControlMessage(ws, msg) {
     if (peerInfo && peerInfo.ws && peerInfo.ws.readyState === WebSocket.OPEN) {
       safeSend(peerInfo.ws, { class: 'control', t: 'pair.revoked', by: fromId });
       if (msg.revokeDevice) {
-        try { peerInfo.ws.close(4003, 'Pairing revoked by owner'); } catch {}
+        try { peerInfo.ws.close(4003, 'Pairing revoked by owner'); } catch { }
       }
     }
     safeSend(ws, { class: 'control', t: 'pair.revoked', peerId });
@@ -733,11 +736,11 @@ function maybeDispatchFcmWake(targetId, msgId, ttlS) {
         headers: { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(bodyStr) },
         timeout: 4000
       }, (res) => res.resume());
-      req.on('error', () => {});
+      req.on('error', () => { });
       req.write(bodyStr);
       req.end();
       return true;
-    } catch {}
+    } catch { }
   } else if (FCM_LEGACY_KEY) {
     try {
       const bodyStr = JSON.stringify({ to: rec.fcmToken, priority: 'high', time_to_live: wakePayload.ttl_s, data: wakePayload });
@@ -750,11 +753,11 @@ function maybeDispatchFcmWake(targetId, msgId, ttlS) {
         },
         timeout: 4000
       }, (res) => res.resume());
-      req.on('error', () => {});
+      req.on('error', () => { });
       req.write(bodyStr);
       req.end();
       return true;
-    } catch {}
+    } catch { }
   }
   return false;
 }
@@ -795,7 +798,7 @@ function handleBinaryStreamFrame(fromDeviceId, buffer) {
     buffer.copy(hdr, 0, 0, 6);
     hdr.writeUInt16BE(cleanMetaBuf.length, 6);
     recipient.ws.send(Buffer.concat([hdr, cleanMetaBuf, buffer.subarray(8 + metaLen)]), { binary: true });
-  } catch {}
+  } catch { }
 }
 
 function validateEnvelope(env) {
@@ -933,7 +936,7 @@ setInterval(() => {
   wss.clients.forEach((ws) => {
     if (ws.isAlive === false) return ws.terminate();
     ws.isAlive = false;
-    try { ws.ping(); } catch {}
+    try { ws.ping(); } catch { }
   });
 
   pairingTickets.forEach((rec, key) => {

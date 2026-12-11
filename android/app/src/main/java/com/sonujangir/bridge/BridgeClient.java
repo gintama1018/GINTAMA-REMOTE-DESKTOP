@@ -224,7 +224,19 @@ public class BridgeClient {
         return outbox;
     }
 
+    private boolean canAttemptConnect() {
+        return isPaired()
+                || (authToken != null && authToken.trim().length() >= 16)
+                || (activePairing != null && "connecting".equals(activePairing.status));
+    }
+
     public synchronized void connect() {
+        if (!canAttemptConnect()) {
+            shouldReconnect = false;
+            Log.d(TAG, "Waiting for QR pairing before connecting to Relay");
+            mainHandler.post(() -> listener.onConnectionStateChanged(false, false));
+            return;
+        }
         shouldReconnect = !"battery_saver".equals(powerMode);
         reconnectAttempts = 0;
         mainHandler.removeCallbacks(reconnectRunnable);
@@ -232,6 +244,7 @@ public class BridgeClient {
     }
 
     public synchronized void reconnectIfNeeded() {
+        if (!canAttemptConnect()) return;
         if (!isRelayConnected) {
             shouldReconnect = !"battery_saver".equals(powerMode);
             reconnectAttempts = 0;
@@ -264,6 +277,11 @@ public class BridgeClient {
             try {
                 oldSocket.close(1000, "Replacing connection");
             } catch (Exception ignored) {}
+        }
+
+        if (!canAttemptConnect()) {
+            Log.d(TAG, "Skipping openSocket(): device unpaired and no active QR pairing");
+            return;
         }
 
         String clean = (relayHost != null ? relayHost.trim() : "");
@@ -326,42 +344,52 @@ public class BridgeClient {
                 isRelayConnected = false;
                 isDesktopConnected = false;
                 mainHandler.post(() -> listener.onConnectionStateChanged(false, false));
-                if (code == 4003 && activePairing != null && "connecting".equals(activePairing.status)) {
-                    activePairing.status = "error";
-                    String msg = (reason != null && !reason.isEmpty()) ? reason : "Relay authentication rejected";
-                    mainHandler.post(() -> listener.onPairingError(msg));
+                if (code == 4003) {
+                    shouldReconnect = false;
+                    if (activePairing != null && "connecting".equals(activePairing.status)) {
+                        activePairing.status = "error";
+                        String msg = (reason != null && !reason.isEmpty()) ? reason : "Relay authentication rejected";
+                        mainHandler.post(() -> listener.onPairingError(msg));
+                    }
                 }
                 if (shouldReconnect && code != 4002 && code != 4003) {
-                    scheduleReconnect();
+                    scheduleReconnect(0L);
                 }
             }
 
             @Override
             public void onFailure(WebSocket ws, Throwable t, Response response) {
                 if (ws != BridgeClient.this.webSocket) return;
+                int httpCode = (response != null ? response.code() : 0);
                 String err = t != null ? t.getMessage() : "unknown";
-                Log.e(TAG, "WebSocket failure: " + err);
+                Log.e(TAG, "WebSocket failure (http=" + httpCode + "): " + err);
                 isRelayConnected = false;
                 isDesktopConnected = false;
                 mainHandler.post(() -> listener.onConnectionStateChanged(false, false));
+
+                boolean isRateLimited = (httpCode == 429) || (err != null && err.contains("429"));
+                String uiErr = isRateLimited
+                        ? "Relay rate-limited (429). Wait ~60 seconds before scanning QR again."
+                        : ("Connection failed: " + err);
+
                 if (activePairing != null && "connecting".equals(activePairing.status)) {
                     activePairing.status = "error";
-                    mainHandler.post(() -> listener.onPairingError("Connection failed: " + err));
-                }
-                if (shouldReconnect) {
-                    scheduleReconnect();
+                    shouldReconnect = false;
+                    mainHandler.post(() -> listener.onPairingError(uiErr));
+                } else if (shouldReconnect) {
+                    scheduleReconnect(isRateLimited ? 60000L : 0L);
                 }
             }
         });
         this.webSocket = newSocket;
     }
 
-    private void scheduleReconnect() {
-        if ("battery_saver".equals(powerMode)) return;
+    private void scheduleReconnect(long minFloorMs) {
+        if ("battery_saver".equals(powerMode) || !canAttemptConnect()) return;
         mainHandler.removeCallbacks(reconnectRunnable);
         long baseMs = "balanced".equals(powerMode) ? 3000L : 1500L;
         long jitter = (long) (Math.random() * 800);
-        long delayMs = Math.min(60000L, (long) (baseMs * Math.pow(1.6, Math.min(reconnectAttempts, 6))) + jitter);
+        long delayMs = Math.max(minFloorMs, Math.min(60000L, (long) (baseMs * Math.pow(1.6, Math.min(reconnectAttempts, 6))) + jitter));
         reconnectAttempts++;
         Log.d(TAG, "Scheduling relay reconnect in " + delayMs + "ms");
         mainHandler.postDelayed(reconnectRunnable, delayMs);
