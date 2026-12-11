@@ -1,16 +1,24 @@
-# Preserve WebView JavascriptInterface bridge & reflection attributes under R8
+# Preserve Kotlin / Compose metadata & reflection attributes under R8
 -keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
 
--keepclassmembers class com.sonujangir.bridge.** {
-    @android.webkit.JavascriptInterface <methods>;
+# Prevent R8 full-mode from stripping reflection-accessed Compose 1.6 CompositionLocals (b/346808608)
+-keep public class androidx.compose.ui.platform.AndroidCompositionLocals_androidKt {
+    public static *** getLocalLifecycleOwner();
+    public static *** getLocalSavedStateRegistryOwner();
 }
--keep class com.sonujangir.bridge.MainActivity$AndroidBridge { *; }
 
-# Keep AndroidManifest components & WorkManager worker constructors
+# Keep AndroidManifest components, ViewModel constructors & WorkManager workers
+-keep public class com.sonujangir.bridge.MainActivity
+-keep public class com.sonujangir.bridge.BridgeViewModel {
+    public <init>(...);
+}
 -keep public class com.sonujangir.bridge.BootReceiver
 -keep public class com.sonujangir.bridge.ApprovalActionReceiver
 -keep public class com.sonujangir.bridge.BridgeService
 -keep public class com.sonujangir.bridge.BridgeWatchdogWorker
+-keepclassmembers class * extends androidx.lifecycle.ViewModel {
+    public <init>(...);
+}
 -keepclassmembers class * extends androidx.work.ListenableWorker {
     public <init>(android.content.Context, androidx.work.WorkerParameters);
 }
@@ -21,6 +29,7 @@
 -keep class com.goterl.lazysodium.** { *; }
 -dontwarn com.sun.jna.**
 -dontwarn com.goterl.lazysodium.**
+-dontwarn kotlinx.coroutines.**
 
 # OkHttp / Okio optional platform annotations
 -dontwarn okio.**

@@ -90,6 +90,7 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         void onSentryAlert(JSONObject alertData);
         void onCamPeekReceived(byte[] imageBytes);
         void onSentryStateChanged(boolean armed, String message);
+        void onStreamFrame(int streamType, byte[] jpegBytes);
         void onStreamStats(String stream, int fps);
         void onLaptopEvent(JSONObject eventData);
         void onWindowsToast(JSONObject toastData);
@@ -793,6 +794,9 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
             cameraFrameCount.incrementAndGet();
         } else {
             screenFrameCount.incrementAndGet();
+        }
+        if (activityCallback != null) {
+            activityCallback.onStreamFrame(streamType, jpegBytes);
         }
     }
 

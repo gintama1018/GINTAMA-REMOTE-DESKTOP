@@ -22,7 +22,7 @@ Bridge Remote is an out-of-band remote approval companion and workstation contro
 | Native Windows Event Watchers | Implemented (Phase 2) | `bridge_native.exe` (`EnumWindows` apps, native battery/display) & `BridgeMonitor` `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE` skipping password-manager `ExcludeClipboardContentFromMonitorProcessing`) replace hot-path PowerShell/polling |
 | Policy, Scoped Grants & Audit | Implemented (Phase 3) | On-device + host command risk classifier (`policy_engine.js` / `CommandRiskClassifier.java`), biometric-gated 10m workspace-scoped grants, auto-deny rules, SHA-256 hash-chained `audit.jsonl`, & live `BridgeTray` / Android capability banners |
 | Release Engineering, CI & Modular Agent | Implemented (Phase 3) | Split `desktop/agent.js` into `action_registry.js`, `approval_manager.js`, `ipc_server.js`; enabled Android R8/ProGuard (`minifyEnabled true`, `shrinkResources true`) + signing config; added GitHub Actions CI & Windows per-user installer/packager (`installer/`) |
-| Kotlin Compose UI Rewrite | Planned (Phase 3) | Android currently uses Java Service + offline-bundled WebView UI |
+| Kotlin Compose UI Rewrite | Implemented (Phase 3) | Native Kotlin + Jetpack Compose Material 3 (`BridgeViewModel` + `StateFlow` + `BridgeHistoryDb` SQLite audit store) replacing the legacy WebView + `@JavascriptInterface` surface |
 
 ---
 
@@ -32,7 +32,7 @@ Bridge Remote is an out-of-band remote approval companion and workstation contro
 2. **Desktop Agent & Trust Core (`desktop/agent.js`, `approval_manager.js`, `ipc_server.js`, `action_registry.js`, `policy_engine.js`, `audit_log.js`, `crypto_core.js`, `logger.js`):** Maintains persistent Ed25519 identity (`%LOCALAPPDATA%\Bridge\keys.json`), paired phone public keys (`pairings.json`), monotonic sequence counters (`seq_state.json`), canonical JSON SHA-256 request digests, ECDSA decision verification, schema-validated `ACTION_REGISTRY`, command risk & scoped grant evaluation, tamper-evident hash-chained `audit.jsonl`, and structured redacted logging.
 3. **Desktop Supervisor & Pair CLI (`desktop/BridgeTray.cs`, `desktop/pair_cli.js`):** Native WinForms system tray app (`BridgeTray.exe`) managing `agent.js`, displaying green/amber/red connectivity status, rendering QR + 6-digit SAS pairing dialogs, Pause/Resume controls, log access, and Panic (revoke all + lock PC).
 4. **Cloud Relay (`relay/server.js`):** Enforces WebSocket `auth.challenge`/`auth.response` signatures, public-key pinning, IP auth throttling, mutual `pairings` enforcement for both JSON envelopes and binary `BRMS` frames, and server-stamped `from`.
-5. **Android Companion (`android/`):** Native Java service & activity hosting `Phase1Crypto.java` (dual hardware KeyStore EC P-256 keys), `BridgeOutbox.java`, multi-request monotonic approval queue, Google Code Scanner QR reader, `BiometricPrompt.CryptoObject` signing, offline-bundled WebView (`styles.css` + strict CSP), and `LocalMjpegServer`.
+5. **Android Companion (`android/`):** Native Kotlin Jetpack Compose Material 3 UI (`MainActivity.kt`, `BridgeViewModel.kt`, `BridgeHistoryDb.kt`) backed by `BridgeService.java`, `Phase1Crypto.java` (dual hardware KeyStore EC P-256 keys + X25519/XChaCha20), `BridgeOutbox.java`, multi-request monotonic approval queue, Google Code Scanner QR reader, and `BiometricPrompt.CryptoObject` signing — zero WebView / `@JavascriptInterface` surface.
 
 ---
 
