@@ -10,5 +10,7 @@ services:
     healthCheckPath: /healthz
     envVars:
       - key: NODE_VERSION
-        value: 20.0.0
+        value: 20.18.0
+      - key: BRIDGE_AUTH_TOKEN
+        sync: false
 

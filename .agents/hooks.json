@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"C:\\Users\\hp\\Downloads\\REMOSTE\\desktop\\hook.js\"",
+            "command": "node desktop/hook.js",
             "timeout": 130
           }
         ]
@@ -15,4 +15,3 @@
     ]
   }
 }
-

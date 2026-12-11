@@ -4,55 +4,12 @@
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"/>
   <meta name="theme-color" content="#faf5ee"/>
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: http://127.0.0.1:*; connect-src 'self' http://127.0.0.1:* https:;"/>
   <title>Bridge Remote</title>
-  
-  <link rel="preconnect" href="https://fonts.googleapis.com"/>
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin=""/>
-  <link href="https://fonts.googleapis.com/css2?family=EB+Garamond:ital,wght@0,400..800;1,400..800&family=Manrope:wght@300;400;500;600;700;800&family=Material+Symbols+Outlined:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=swap" rel="stylesheet"/>
-  
-  <script src="https://cdn.tailwindcss.com"></script>
-  <script>
-    tailwind.config = {
-      darkMode: "class",
-      theme: {
-        extend: {
-          colors: {
-            "primary": "#c2652a",
-            "primary-container": "#e08850",
-            "primary-fixed": "#fbe8d8",
-            "primary-fixed-dim": "#f0a878",
-            "on-primary": "#ffffff",
-            "on-primary-fixed": "#401a08",
-            "secondary": "#78706a",
-            "secondary-container": "#eae2da",
-            "on-secondary-container": "#605850",
-            "tertiary": "#8c3c3c",
-            "tertiary-container": "#d47070",
-            "surface": "#faf5ee",
-            "surface-dim": "#dcd6cc",
-            "surface-bright": "#faf5ee",
-            "surface-container-lowest": "#ffffff",
-            "surface-container-low": "#f6f0e8",
-            "surface-container": "#f2ece4",
-            "surface-container-high": "#ece6dc",
-            "surface-container-highest": "#e6e0d6",
-            "on-surface": "#3a302a",
-            "on-surface-variant": "#605850",
-            "outline": "#9a9088",
-            "outline-variant": "#d8d0c8",
-            "error": "#c0392b",
-            "error-container": "#fce4e0"
-          },
-          fontFamily: {
-            headline: ["EB Garamond", "Georgia", "serif"],
-            body: ["Manrope", "-apple-system", "sans-serif"],
-            label: ["Manrope", "sans-serif"]
-          }
-        }
-      }
-    };
-  </script>
-  
+
+  <link rel="stylesheet" href="fonts/fonts.css"/>
+  <link rel="stylesheet" href="styles.css"/>
+
   <style>
     * { -webkit-tap-highlight-color: transparent; }
     html, body {
@@ -181,8 +138,8 @@
               <span class="font-mono text-on-surface font-medium truncate max-w-[140px]" id="auth-relay-host">onrender.com</span>
             </div>
             <div class="flex items-center justify-between w-full px-2 gap-4">
-              <span>Channel</span>
-              <span class="font-mono text-on-surface font-medium">WSS · TLS 1.3</span>
+              <span>Auth Mode</span>
+              <span class="font-mono text-on-surface font-medium">Hardware ECDSA Key</span>
             </div>
             <div class="flex items-center justify-between w-full px-2 gap-4">
               <span>Fail-Safe</span>
@@ -197,10 +154,20 @@
         <!-- Ambient Warm Accent Scrim -->
         <div class="absolute -top-12 -right-12 w-32 h-32 bg-primary-fixed/40 rounded-full blur-2xl pointer-events-none"></div>
 
-        <!-- Agent Pill Badge -->
-        <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-container text-on-surface-variant text-[11px] font-body font-medium mb-4 tracking-wide">
-          <span class="material-symbols-outlined text-[15px] text-primary">smart_toy</span>
-          <span id="card-agent-badge">Google Antigravity</span>
+        <!-- Agent Pill Badge + Live Monotonic Countdown + Queue Cycle -->
+        <div class="w-full flex items-center justify-between gap-2 mb-4">
+          <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-surface-container text-on-surface-variant text-[11px] font-body font-medium tracking-wide">
+            <span class="material-symbols-outlined text-[15px] text-primary">smart_toy</span>
+            <span id="card-agent-badge">Google Antigravity</span>
+          </div>
+          <div class="flex items-center gap-1.5">
+            <button type="button" id="queue-cycle-btn" onclick="cycleApprovalQueue()" class="hidden px-2.5 py-1 rounded-full bg-primary/15 text-primary text-[10px] font-mono font-bold hover:bg-primary/25 transition-colors">
+              1 of 1
+            </button>
+            <span id="card-countdown-pill" class="px-2.5 py-1 rounded-full bg-surface-container text-on-surface-variant text-[11px] font-mono font-semibold">
+              Idle
+            </span>
+          </div>
         </div>
 
         <h1 class="font-headline text-3xl text-on-surface font-normal tracking-tight mb-2" id="card-title">
@@ -218,7 +185,7 @@
 
         <!-- Progressive Disclosure Trigger -->
         <button class="group flex items-center justify-center gap-1.5 text-xs font-body font-medium text-primary hover:text-on-primary-fixed-variant transition-colors py-1.5 px-3 rounded-full hover:bg-surface-container-low mb-1" id="toggle-specs-btn" type="button">
-          <span id="toggle-label">Tap to reveal payload & sandbox specs</span>
+          <span id="toggle-label">Tap to reveal request metadata</span>
           <span class="material-symbols-outlined text-[16px] transition-transform duration-300" id="toggle-chevron">keyboard_arrow_down</span>
         </button>
 
@@ -235,7 +202,11 @@
             </div>
             <div class="flex items-center justify-between">
               <span class="text-[11px]">Timeout Boundary</span>
-              <span class="font-mono text-primary text-[11px] font-medium">120s monotonic</span>
+              <span class="font-mono text-primary text-[11px] font-medium" id="card-timeout-label">120s monotonic</span>
+            </div>
+            <div class="flex items-center justify-between">
+              <span class="text-[11px]">SHA-256 Digest</span>
+              <span class="font-mono text-on-surface text-[10px] truncate max-w-[160px]" id="card-digest">-</span>
             </div>
           </div>
         </div>
@@ -273,7 +244,7 @@
         <!-- Discreet Trust Badge -->
         <div class="flex items-center gap-1.5 mt-5 text-[11px] font-body text-on-surface-variant opacity-80 select-none">
           <span class="material-symbols-outlined text-[14px] text-primary">lock</span>
-          <span>Encrypted Outbound Tunnel · Zero Open Ports</span>
+          <span>Outbound TLS Tunnel · PreToolUse Checkpoint</span>
         </div>
       </div>
     </div>
@@ -294,56 +265,11 @@
   "agent": "google-antigravity",
   "tool": "run_command",
   "command": "git status",
-  "target": "dev_laptop_01",
-  "sandboxed": true
+  "target": "paired-workstation",
+  "checkpoint": "PreToolUse"
 }</code></pre>
         <button class="w-full h-11 rounded-full bg-primary text-on-primary text-xs font-semibold font-body" onclick="closeInspectModal()" type="button">
           Return to Authorization
-        </button>
-      </div>
-    </div>
-
-    <!-- Unlock PC Modal Drawer -->
-    <div class="fixed inset-0 z-50 bg-[#3a302a]/60 backdrop-blur-sm hidden items-end sm:items-center justify-center p-4" id="unlock-modal">
-      <div class="bg-surface-container-lowest w-full max-w-sm rounded-3xl p-6 shadow-2xl flex flex-col gap-4 border border-outline-variant/40">
-        <div class="flex items-center justify-between">
-          <div class="flex items-center gap-2.5">
-            <div class="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary">
-              <span class="material-symbols-outlined text-[20px]">lock_open</span>
-            </div>
-            <h2 class="font-headline text-xl text-on-surface">Unlock Workstation</h2>
-          </div>
-          <button class="w-7 h-7 rounded-full bg-surface-container flex items-center justify-center text-on-surface-variant hover:text-primary" onclick="closeUnlockModal()" type="button">
-            <span class="material-symbols-outlined text-[16px]">close</span>
-          </button>
-        </div>
-
-        <p class="text-xs text-on-surface-variant leading-relaxed">
-          Authenticate using your phone's biometric fingerprint or enter your Windows PIN to unlock.
-        </p>
-
-        <!-- PIN Input -->
-        <div class="flex flex-col gap-1.5">
-          <label class="text-[11px] font-semibold text-on-surface" for="unlock-pin-input">Windows PIN / Password</label>
-          <div class="flex items-center gap-2 bg-surface-container-low rounded-xl px-4 py-2.5 border border-outline-variant/30">
-            <span class="material-symbols-outlined text-[18px] text-on-surface-variant">password</span>
-            <input class="bg-transparent flex-1 text-xs font-mono tracking-wider text-on-surface focus:outline-none" id="unlock-pin-input" placeholder="Enter PIN..." type="password"/>
-            <button class="text-[11px] font-semibold text-primary px-2" id="toggle-pin-btn" type="button" onclick="togglePinVisibility()">Reveal</button>
-          </div>
-          <label class="flex items-center gap-2 mt-1 cursor-pointer select-none">
-            <input type="checkbox" id="remember-pin-chk" class="accent-primary rounded"/>
-            <span class="text-[11px] text-on-surface-variant">Remember PIN securely on this phone</span>
-          </label>
-        </div>
-
-        <!-- Biometric Button -->
-        <button onclick="triggerBiometricUnlock()" class="w-full py-3 px-4 rounded-full bg-primary text-on-primary font-semibold text-xs tracking-wide shadow-sm flex items-center justify-center gap-2 active:scale-[0.98] transition-all">
-          <span class="material-symbols-outlined text-[18px]">fingerprint</span>
-          <span>Verify Fingerprint &amp; Unlock</span>
-        </button>
-
-        <button onclick="triggerDirectUnlock()" class="w-full py-2.5 px-4 rounded-full bg-surface-container text-on-surface font-semibold text-xs hover:bg-surface-container-high transition-all">
-          Unlock with PIN Directly
         </button>
       </div>
     </div>
@@ -380,9 +306,9 @@
     <div id="cam-peek-lightbox" class="fixed inset-0 z-50 bg-[#121216]/95 backdrop-blur-md hidden flex-col items-center justify-between p-4">
       <div class="w-full flex items-center justify-between max-w-lg pt-2 pb-2">
         <div class="flex items-center gap-2">
-          <div class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse"></div>
-          <span class="font-headline text-sm font-semibold text-white">Stealth Cam • Live Feed</span>
-          <span class="text-[10px] bg-white/10 text-white/70 px-2 py-0.5 rounded-full font-mono">Headless</span>
+          <div class="w-2.5 h-2.5 rounded-full bg-emerald-500 animate-pulse" id="cam-live-dot"></div>
+          <span class="font-headline text-sm font-semibold text-white">Stealth Cam • Live Video</span>
+          <span id="cam-live-fps-badge" class="text-[10px] bg-emerald-500/20 text-emerald-300 px-2 py-0.5 rounded-full font-mono">CONNECTING</span>
         </div>
         <button onclick="closeStealthCamView()" class="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 text-white flex items-center justify-center active:scale-95 transition-all">
           <span class="material-symbols-outlined text-[18px]">close</span>
@@ -392,19 +318,19 @@
       <div class="flex-1 w-full max-w-3xl flex items-center justify-center overflow-hidden my-2 relative">
         <div id="cam-spinner" class="absolute inset-0 flex flex-col items-center justify-center gap-2 text-white/70 text-xs">
           <span class="material-symbols-outlined text-3xl animate-spin text-primary">progress_activity</span>
-          <span>Connecting stealth camera feed...</span>
+          <span>Starting real-time stealth camera stream...</span>
         </div>
-        <img id="cam-peek-img" src="" alt="Live Stealth Feed" class="max-w-full max-h-[72vh] object-contain rounded-xl shadow-2xl border border-white/15 hidden"/>
+        <img id="cam-peek-img" src="" alt="Live Stealth Video" onload="onCamFrameLoaded()" class="max-w-full max-h-[72vh] object-contain rounded-xl shadow-2xl border border-white/15 hidden"/>
       </div>
 
       <div class="w-full max-w-md flex items-center justify-center gap-3 pb-4">
-        <button onclick="toggleCamLiveStream()" id="cam-stream-btn" class="flex-1 py-3 px-4 bg-white/15 hover:bg-white/25 text-white rounded-full font-label text-xs font-semibold flex items-center justify-center gap-2 active:scale-95 transition-all">
+        <button onclick="toggleCamLiveStream()" id="cam-stream-btn" class="flex-1 py-3 px-4 bg-emerald-600 hover:bg-emerald-500 text-white rounded-full font-label text-xs font-semibold flex items-center justify-center gap-2 active:scale-95 transition-all">
           <span class="material-symbols-outlined text-[16px]">videocam</span>
-          <span id="cam-stream-label">Auto-Refresh (1.5s)</span>
+          <span id="cam-stream-label">Live Stream: ON</span>
         </button>
-        <button onclick="requestSingleCamFrame()" class="py-3 px-5 bg-primary text-on-primary rounded-full font-label text-xs font-semibold flex items-center justify-center gap-2 shadow-lg active:scale-95 transition-all">
-          <span class="material-symbols-outlined text-[16px]">sync</span>
-          <span>Refresh</span>
+        <button onclick="saveCurrentCamSnapshot()" class="py-3 px-5 bg-primary text-on-primary rounded-full font-label text-xs font-semibold flex items-center justify-center gap-2 shadow-lg active:scale-95 transition-all">
+          <span class="material-symbols-outlined text-[16px]">download</span>
+          <span>Save Frame</span>
         </button>
       </div>
     </div>
@@ -433,9 +359,9 @@
         </div>
 
         <div class="w-full flex flex-col gap-2 mt-2">
-          <button onclick="dismissSentryAlertAndUnlock()" class="w-full py-3.5 px-4 bg-red-600 hover:bg-red-500 text-white rounded-full font-label text-xs font-bold tracking-wide flex items-center justify-center gap-2 shadow-lg active:scale-95 transition-all">
-            <span class="material-symbols-outlined text-[18px]">lock_open</span>
-            <span>Verify Fingerprint &amp; Unlock PC</span>
+          <button onclick="closeSentryAlertModal(); openStealthCamView();" class="w-full py-3.5 px-4 bg-red-600 hover:bg-red-500 text-white rounded-full font-label text-xs font-bold tracking-wide flex items-center justify-center gap-2 shadow-lg active:scale-95 transition-all">
+            <span class="material-symbols-outlined text-[18px]">visibility</span>
+            <span>Open Stealth Live Cam</span>
           </button>
           <button onclick="closeSentryAlertModal()" class="w-full py-2.5 px-4 bg-white/10 hover:bg-white/20 text-white/80 rounded-full font-label text-xs font-semibold transition-all">
             Dismiss Alert
@@ -470,8 +396,8 @@
             </span>
           </div>
           <div class="flex items-center justify-between pt-1 border-t border-outline-variant/20">
-            <span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant font-medium">Session Cipher</span>
-            <span class="font-label text-xs text-secondary font-mono">TLS-1.3 · chacha20-poly1305</span>
+            <span class="font-label text-[11px] uppercase tracking-wider text-on-surface-variant font-medium">Transport Security</span>
+            <span class="font-label text-xs text-secondary font-mono">WSS TLS · Token Auth</span>
           </div>
         </div>
 
@@ -508,6 +434,30 @@
           </div>
         </div>
 
+        <!-- Laptop Session & Notification Mirror Feed -->
+        <div class="bg-surface-container-low rounded-2xl p-5 shadow-sm flex flex-col gap-3 border border-outline-variant/30">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-2.5 min-w-0">
+              <div class="w-9 h-9 rounded-full bg-primary/10 flex items-center justify-center text-primary shrink-0">
+                <span class="material-symbols-outlined text-[20px]">notifications_active</span>
+              </div>
+              <div class="min-w-0">
+                <h3 class="font-headline text-base font-semibold text-on-surface truncate">Laptop Alerts &amp; Mirror</h3>
+                <p class="font-label text-[11px] text-secondary truncate">Unlock · Power · Windows Toasts</p>
+              </div>
+            </div>
+            <div class="flex items-center gap-1.5 shrink-0">
+              <span id="laptop-lock-badge" class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-surface-container-high text-on-surface-variant">MONITORING</span>
+            </div>
+          </div>
+
+          <div id="laptop-events-feed" class="flex flex-col gap-1.5 max-h-36 overflow-y-auto pr-0.5">
+            <div class="text-[11px] text-on-surface-variant bg-surface-container-lowest/70 rounded-xl px-3 py-2.5 border border-outline-variant/20">
+              Real-time alerts for PC unlock, battery, and Windows notifications will stream here.
+            </div>
+          </div>
+        </div>
+
         <!-- Immediate Actions Grid -->
         <div class="flex flex-col gap-3">
           <div class="flex items-center justify-between px-1">
@@ -515,27 +465,16 @@
             <span class="font-label text-[11px] text-secondary">Zero-Latency Bus</span>
           </div>
           
-          <div class="grid grid-cols-2 gap-3">
+          <div class="grid grid-cols-1 gap-3">
             <!-- Lock Laptop -->
             <button class="group relative flex items-center justify-between px-4 py-3.5 bg-surface-container-lowest hover:bg-surface-container transition-all rounded-2xl shadow-sm text-left active:scale-[0.98] border border-outline-variant/30" id="lock-btn" onclick="lockLaptopAction()">
               <div class="flex items-center gap-2.5 min-w-0">
                 <div class="w-8 h-8 rounded-full bg-primary/10 flex items-center justify-center text-primary group-hover:bg-primary group-hover:text-on-primary transition-colors">
                   <span class="material-symbols-outlined text-[18px]">lock</span>
                 </div>
-                <span class="font-label text-xs font-semibold text-on-surface truncate">Lock PC</span>
+                <span class="font-label text-xs font-semibold text-on-surface truncate">Lock Workstation PC</span>
               </div>
-              <span class="font-label text-[10px] text-secondary">Instant</span>
-            </button>
-
-            <!-- Unlock Laptop -->
-            <button class="group relative flex items-center justify-between px-4 py-3.5 bg-surface-container-lowest hover:bg-surface-container transition-all rounded-2xl shadow-sm text-left active:scale-[0.98] border border-outline-variant/30" id="unlock-btn" onclick="openUnlockModal()">
-              <div class="flex items-center gap-2.5 min-w-0">
-                <div class="w-8 h-8 rounded-full bg-primary flex items-center justify-center text-on-primary shadow-sm">
-                  <span class="material-symbols-outlined text-[18px]">lock_open</span>
-                </div>
-                <span class="font-label text-xs font-semibold text-on-surface truncate">Unlock PC</span>
-              </div>
-              <span class="material-symbols-outlined text-primary text-[16px]">fingerprint</span>
+              <span class="font-label text-[10px] text-secondary">Instant Win32 Lock</span>
             </button>
           </div>
 
@@ -583,9 +522,9 @@
               <span class="material-symbols-outlined text-primary text-[18px]">content_paste</span>
               <h3 class="font-headline text-base font-semibold text-on-surface">Universal Clipboard Sync</h3>
             </div>
-            <div class="flex items-center gap-1.5 bg-primary/10 px-2.5 py-0.5 rounded-full border border-primary/20">
-              <span class="w-1.5 h-1.5 rounded-full bg-primary animate-pulse"></span>
-              <span class="font-label text-[10px] text-primary font-semibold">Auto-Sync Active</span>
+            <div class="flex items-center gap-1.5 bg-surface-container-high px-2.5 py-0.5 rounded-full border border-outline-variant/30">
+              <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+              <span class="font-label text-[10px] text-on-surface-variant font-semibold">Manual / Opt-In</span>
             </div>
           </div>
 
@@ -627,14 +566,10 @@
             </div>
             <textarea id="clipboard-input" rows="2" placeholder="Type text, URL, or code to send to PC..." class="w-full bg-surface-container-lowest text-xs font-mono text-on-surface p-3 rounded-xl border border-outline-variant/40 focus:outline-none focus:border-primary resize-none placeholder:text-outline"></textarea>
 
-            <div class="grid grid-cols-2 gap-2.5 pt-1">
-              <button onclick="sendTextToPcClipboard()" class="py-2.5 px-3 rounded-full bg-surface-container text-on-surface hover:bg-surface-container-high text-xs font-semibold flex items-center justify-center gap-1.5 border border-outline-variant/30 active:scale-[0.98] transition-all" type="button">
-                <span class="material-symbols-outlined text-[15px] text-primary">assignment</span>
-                <span>Copy to PC</span>
-              </button>
-              <button onclick="pasteTextToPcDirectly()" class="py-2.5 px-3 rounded-full bg-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm active:scale-[0.98] transition-all" type="button">
-                <span class="material-symbols-outlined text-[15px]">input</span>
-                <span>Paste on PC (Ctrl+V)</span>
+            <div class="pt-1">
+              <button onclick="sendTextToPcClipboard()" class="w-full py-2.5 px-3 rounded-full bg-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm active:scale-[0.98] transition-all" type="button">
+                <span class="material-symbols-outlined text-[15px]">assignment</span>
+                <span>Send to PC Clipboard (Requires desktop opt-in)</span>
               </button>
             </div>
           </div>
@@ -713,14 +648,14 @@
               <span class="text-xs font-medium">No snapshot captured yet</span>
               <span class="text-[10px] text-secondary mt-1">Tap below for live 720p stream</span>
             </div>
-            <!-- Live Peek Pulsing Badge -->
+            <!-- Live Stream Pulsing Badge -->
             <div id="peek-badge" class="hidden absolute top-3 right-3 bg-red-600 text-white backdrop-blur-md px-2.5 py-1 rounded-full flex items-center gap-1.5 shadow-md">
               <span class="w-2 h-2 rounded-full bg-white animate-ping"></span>
-              <span class="font-label text-[10px] font-bold tracking-wider uppercase">LIVE STREAM</span>
+              <span class="font-label text-[10px] font-bold tracking-wider uppercase" id="screen-live-fps">LIVE</span>
             </div>
             <div class="absolute bottom-3 left-3 bg-surface-container-lowest/90 backdrop-blur-md px-3 py-1 rounded-full flex items-center gap-1.5 shadow-sm">
               <span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
-              <span class="font-label text-[10px] text-on-surface font-semibold tracking-wide" id="frame-info-text">Frame Buffer · 720p Ultra-Fast</span>
+              <span class="font-label text-[10px] text-on-surface font-semibold tracking-wide" id="frame-info-text">Real-Time MJPEG · Zero-Lag</span>
             </div>
             <div class="absolute bottom-3 right-3 bg-surface-container-lowest/90 backdrop-blur-md px-2.5 py-1 rounded-full flex items-center gap-1 shadow-sm opacity-85 group-hover:opacity-100">
               <span class="material-symbols-outlined text-[13px] text-on-surface">fullscreen</span>
@@ -736,7 +671,7 @@
             </button>
             <button class="flex-1 py-3 px-3 bg-surface-container text-on-surface hover:bg-surface-container-high transition-all rounded-full flex items-center justify-center gap-1.5 font-label text-xs font-semibold border border-outline-variant/30 active:scale-[0.98]" id="peek-toggle-btn" onclick="toggleLivePeek()" type="button">
               <span class="material-symbols-outlined text-[16px]">videocam</span>
-              <span>Live Peek: OFF</span>
+              <span>Live Stream: OFF</span>
             </button>
             <button class="w-11 h-11 rounded-full bg-surface-container-lowest hover:bg-surface-container flex items-center justify-center text-on-surface-variant shadow-sm border border-outline-variant/30 active:scale-95 transition-all" onclick="openScreenshotLightbox()" title="View Fullscreen" type="button">
               <span class="material-symbols-outlined text-[18px]">zoom_in</span>
@@ -868,56 +803,45 @@
               <div class="mt-3 flex items-center justify-between text-[11px] text-on-surface-variant px-1 pt-2 border-t border-outline-variant/20">
                 <span class="flex items-center gap-1.5">
                   <span class="w-1.5 h-1.5 rounded-full bg-primary"></span>
-                  Encrypted Outbound Tunnel
+                  Outbound TLS Tunnel (WSS)
                 </span>
-                <span class="font-mono text-[10px]">Render 24/7</span>
+                <span class="font-mono text-[10px]">Zero Inbound Ports</span>
               </div>
             </div>
           </div>
         </div>
 
-        <!-- Invariants Card with Apple-Style Toggles -->
-        <div class="bg-surface-container-lowest rounded-3xl p-5 shadow-sm border border-outline-variant/30 flex flex-col gap-4">
-          <span class="text-[11px] font-semibold tracking-wider uppercase text-on-surface-variant">Security Invariants</span>
-          
+        <!-- Runtime Security Posture Card -->
+        <div class="bg-surface-container-lowest rounded-3xl p-5 shadow-sm border border-outline-variant/30 flex flex-col gap-3">
+          <span class="text-[11px] font-semibold tracking-wider uppercase text-on-surface-variant">Active Phase 1 Trust Core</span>
           <div class="flex items-center justify-between py-1">
-            <div class="pr-3">
-              <div class="text-[13px] font-semibold text-on-surface">Strict Timeout Fallback</div>
-              <div class="text-[11px] text-on-surface-variant">Revert to local prompt if phone is offline</div>
+            <div>
+              <div class="text-[13px] font-semibold text-on-surface">Cryptographic Device Identity</div>
+              <div class="text-[11px] text-on-surface-variant">Challenge-response ECDSA / Ed25519 keys with paired routing</div>
             </div>
-            <button aria-checked="true" class="w-11 h-6 rounded-full bg-primary relative transition-colors p-0.5" onclick="toggleSwitch(this)" type="button">
-              <span class="block w-5 h-5 rounded-full bg-white shadow-sm translate-x-5 transition-transform"></span>
-            </button>
+            <span class="px-2.5 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-bold">ENFORCED</span>
           </div>
-          
           <div class="h-[1px] bg-outline-variant/20"></div>
-
           <div class="flex items-center justify-between py-1">
-            <div class="pr-3">
-              <div class="text-[13px] font-semibold text-on-surface">Zero Inbound Ports</div>
-              <div class="text-[11px] text-on-surface-variant">Both devices dial outward via WebSockets</div>
+            <div>
+              <div class="text-[13px] font-semibold text-on-surface">Per-Use Biometric Signature</div>
+              <div class="text-[11px] text-on-surface-variant">Keystore ECDSA signature bound to command SHA-256 digest</div>
             </div>
-            <button aria-checked="true" class="w-11 h-6 rounded-full bg-primary relative transition-colors p-0.5" onclick="toggleSwitch(this)" type="button">
-              <span class="block w-5 h-5 rounded-full bg-white shadow-sm translate-x-5 transition-transform"></span>
-            </button>
+            <span class="px-2.5 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-bold">ENFORCED</span>
           </div>
-
           <div class="h-[1px] bg-outline-variant/20"></div>
-
           <div class="flex items-center justify-between py-1">
-            <div class="pr-3">
-              <div class="text-[13px] font-semibold text-on-surface">Biometric Step-Up</div>
-              <div class="text-[11px] text-on-surface-variant">Require fingerprint for destructive commands</div>
+            <div>
+              <div class="text-[13px] font-semibold text-on-surface">Monotonic Anti-Replay &amp; Fail-Safe</div>
+              <div class="text-[11px] text-on-surface-variant">Strict seq counters + single-use rid; timeout reverts locally</div>
             </div>
-            <button aria-checked="false" class="w-11 h-6 rounded-full bg-surface-container-high relative transition-colors p-0.5" onclick="toggleSwitch(this)" type="button">
-              <span class="block w-5 h-5 rounded-full bg-white shadow-sm translate-x-0 transition-transform"></span>
-            </button>
+            <span class="px-2.5 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-bold">ACTIVE</span>
           </div>
         </div>
 
-        <button class="w-full py-4 px-6 rounded-full bg-primary text-on-primary font-medium text-[15px] tracking-tight shadow-md flex items-center justify-center gap-2" type="button" onclick="switchTab('settings')">
+        <button class="w-full py-4 px-6 rounded-full bg-primary text-on-primary font-medium text-[15px] tracking-tight shadow-md flex items-center justify-center gap-2" type="button" onclick="startQrScanPairing()">
           <span class="material-symbols-outlined text-[20px]">qr_code_scanner</span>
-          <span>Pair New Host</span>
+          <span>Pair New Host (Scan QR)</span>
         </button>
       </div>
     </div>
@@ -976,9 +900,9 @@
         <!-- Terminal Output View -->
         <div class="w-full bg-[#1e242b] rounded-2xl p-4 font-mono text-xs text-[#a9b7c6] shadow-sm min-h-[340px] max-h-[460px] overflow-y-auto leading-relaxed border border-[#333d47]" id="terminal-output">
           <div class="text-[#6272a4]">// Bridge Remote Execution Stream</div>
-          <div class="text-[#50fa7b]">&gt; Connected to Cloud Relay on Render (wss://gintama-remote-desktop.onrender.com)</div>
-          <div class="text-[#8be9fd]">&gt; Desktop agent IPC listening on 127.0.0.1:48484</div>
-          <div class="text-[#f1fa8c]">&gt; Ready for Antigravity tool approvals...</div>
+          <div class="text-[#50fa7b]">&gt; Relay TLS WebSocket client initialized</div>
+          <div class="text-[#8be9fd]">&gt; Local desktop IPC requires per-install token (127.0.0.1:48484)</div>
+          <div class="text-[#f1fa8c]">&gt; Configure Relay Host &amp; Auth Token in Settings to connect.</div>
         </div>
       </div>
     </div>
@@ -1030,7 +954,7 @@
           <pre class="bg-surface-container-low p-3.5 rounded-xl font-mono text-[11px] overflow-x-auto leading-relaxed border border-outline-variant/30 text-on-surface"><code><span class="text-[#2e7d32]">+ toolCall: run_command</span>
 <span class="text-[#2e7d32]">+ args: { CommandLine: "echo test" }</span>
 <span class="text-[#c0392b]">- bypassSandbox: false</span>
-<span class="text-on-surface-variant">  cwd: C:\Users\hp\Downloads\REMOSTE</span></code></pre>
+<span class="text-on-surface-variant">  cwd: ~/workspace</span></code></pre>
         </div>
       </div>
     </div>
@@ -1041,34 +965,87 @@
     <div id="tab-settings" class="tab-content">
       <div class="flex flex-col gap-6">
         <div>
-          <span class="text-[11px] font-semibold tracking-widest text-primary uppercase">Configuration</span>
-          <h2 class="font-headline text-2xl font-semibold text-on-surface tracking-tight mt-0.5">Relay Settings</h2>
+          <span class="text-[11px] font-semibold tracking-widest text-primary uppercase">Cryptographic Trust</span>
+          <h2 class="font-headline text-2xl font-semibold text-on-surface tracking-tight mt-0.5">Workstation Pairing</h2>
+        </div>
+
+        <!-- QR Pairing & Pinned Keys Card -->
+        <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 flex flex-col gap-4 border border-outline-variant/30" id="pairing-card">
+          <div class="flex items-center justify-between">
+            <div>
+              <div class="text-xs font-semibold text-on-surface" id="pair-desktop-name">No workstation paired</div>
+              <div class="text-[11px] font-mono text-on-surface-variant mt-0.5 truncate max-w-[200px]" id="pair-desktop-id">Scan desktop QR to bind keys</div>
+            </div>
+            <span id="pair-status-badge" class="px-2.5 py-1 rounded-full bg-surface-container text-on-surface-variant text-[10px] font-bold uppercase">Unpaired</span>
+          </div>
+
+          <div class="bg-surface-container-low rounded-2xl p-3 flex flex-col gap-1.5 text-[10px] font-mono text-on-surface-variant border border-outline-variant/20">
+            <div class="flex items-center justify-between gap-2">
+              <span>Phone Key FP</span>
+              <span class="text-on-surface truncate max-w-[150px]" id="pair-phone-fp">-</span>
+            </div>
+            <div class="flex items-center justify-between gap-2">
+              <span>Desktop Key FP</span>
+              <span class="text-on-surface truncate max-w-[150px]" id="pair-desktop-fp">-</span>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" onclick="startQrScanPairing()" class="py-3 px-4 rounded-full bg-primary text-on-primary text-xs font-semibold flex items-center justify-center gap-1.5 shadow-sm active:scale-[0.98] transition-all">
+              <span class="material-symbols-outlined text-[16px]">qr_code_scanner</span>
+              <span>Scan Laptop QR</span>
+            </button>
+            <button type="button" id="revoke-pair-btn" onclick="revokeCurrentPairingUi()" class="py-3 px-4 rounded-full bg-error-container text-error text-xs font-semibold flex items-center justify-center gap-1.5 active:scale-[0.98] transition-all">
+              <span class="material-symbols-outlined text-[16px]">link_off</span>
+              <span>Revoke Trust</span>
+            </button>
+          </div>
+
+          <div class="flex flex-col gap-1.5 pt-2 border-t border-outline-variant/20">
+            <label class="text-[11px] font-semibold text-on-surface-variant" for="pair-uri-input">Or paste bridge://pair URI</label>
+            <div class="flex items-center gap-2">
+              <input id="pair-uri-input" type="text" spellcheck="false" placeholder="bridge://pair?v=1&r=..." class="flex-1 bg-surface-container-low rounded-xl px-3 py-2 text-[11px] font-mono text-on-surface border border-outline-variant/30 focus:outline-none"/>
+              <button type="button" onclick="startManualUriPairing()" class="px-3.5 py-2 rounded-xl bg-surface-container hover:bg-primary hover:text-on-primary text-xs font-semibold text-on-surface transition-colors">Pair</button>
+            </div>
+          </div>
         </div>
 
         <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 flex flex-col gap-4 border border-outline-variant/30">
           <div class="flex flex-col gap-1.5">
             <label class="text-xs font-semibold text-on-surface flex items-center justify-between" for="relay-host-input">
               <span>Cloud Relay Host</span>
-              <span class="text-[11px] font-mono text-primary font-semibold">Render SSL</span>
+              <span class="text-[11px] font-mono text-primary font-semibold">WSS Required</span>
             </label>
             <div class="flex items-center gap-2 bg-surface-container-low rounded-xl px-4 py-3 border border-outline-variant/30">
               <span class="material-symbols-outlined text-[18px] text-primary">dns</span>
-              <input class="bg-transparent flex-1 text-xs font-mono text-on-surface focus:outline-none" id="relay-host-input" spellcheck="false" type="text" value="gintama-remote-desktop.onrender.com"/>
+              <input class="bg-transparent flex-1 text-xs font-mono text-on-surface focus:outline-none" id="relay-host-input" spellcheck="false" type="text" placeholder="your-relay.onrender.com" value=""/>
             </div>
-            <span class="text-[10px] text-on-surface-variant">Default domain for zero-config cellular connection.</span>
+            <span class="text-[10px] text-on-surface-variant">Remote host uses WSS (TLS). Loopback ws:// allowed only on 127.0.0.1.</span>
           </div>
 
-          <!-- Secret Key Display with Reveal / Copy -->
+          <!-- Shared Relay Auth Token -->
           <div class="flex flex-col gap-1.5">
             <label class="text-xs font-semibold text-on-surface flex items-center justify-between" for="token-val">
-              <span>Handshake Secret Token</span>
-              <span class="text-[11px] text-on-surface-variant">ChaCha20</span>
+              <span>Relay Auth Token (BRIDGE_AUTH_TOKEN)</span>
+              <span class="text-[11px] text-on-surface-variant">Required</span>
             </label>
             <div class="flex items-center gap-2 bg-surface-container-low rounded-xl px-4 py-2.5 border border-outline-variant/30">
               <span class="material-symbols-outlined text-[18px] text-on-surface-variant">key</span>
-              <input class="bg-transparent flex-1 text-xs font-mono tracking-wider text-on-surface focus:outline-none select-all" id="token-val" readonly="" type="password" value="br_sec_9948aef220b3c78891d4e"/>
+              <input class="bg-transparent flex-1 text-xs font-mono tracking-wider text-on-surface focus:outline-none" id="token-val" type="password" spellcheck="false" placeholder="Optional operator secret..." value=""/>
               <button class="text-[11px] font-semibold text-primary px-2.5 py-1 rounded-full hover:bg-primary/10 transition-colors" id="toggle-token-btn" type="button" onclick="toggleTokenVisibility()">Reveal</button>
               <button class="text-[11px] font-semibold text-on-surface-variant hover:text-primary px-2.5 py-1 rounded-full hover:bg-surface-container transition-colors" id="copy-token-btn" type="button" onclick="copyTokenToClipboard()">Copy</button>
+            </div>
+          </div>
+
+          <!-- Device Identity & Peer Laptop ID -->
+          <div class="grid grid-cols-2 gap-3">
+            <div class="flex flex-col gap-1.5">
+              <label class="text-[11px] font-semibold text-on-surface" for="device-id-input">Phone Device ID</label>
+              <input class="bg-surface-container-low rounded-xl px-3 py-2.5 text-xs font-mono text-on-surface border border-outline-variant/30 focus:outline-none" id="device-id-input" spellcheck="false" type="text" placeholder="dev_phone_..." value=""/>
+            </div>
+            <div class="flex flex-col gap-1.5">
+              <label class="text-[11px] font-semibold text-on-surface" for="peer-id-input">Laptop Device ID</label>
+              <input class="bg-surface-container-low rounded-xl px-3 py-2.5 text-xs font-mono text-on-surface border border-outline-variant/30 focus:outline-none" id="peer-id-input" spellcheck="false" type="text" placeholder="(Paired via QR)" value=""/>
             </div>
           </div>
 
@@ -1078,21 +1055,77 @@
           </button>
         </div>
 
-        <!-- Keep-Alive Status -->
-        <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 border border-outline-variant/30 flex flex-col gap-3">
-          <span class="text-[11px] font-semibold tracking-wider uppercase text-on-surface-variant">Render 24/7 Keep-Alive</span>
-          <p class="text-xs text-on-surface-variant leading-relaxed">
-            Cronjob &amp; laptop agent automatically heartbeat the server every 10 minutes to prevent Render free-tier sleep.
-          </p>
-          <div class="flex items-center gap-2 text-xs font-semibold text-primary">
-            <span class="w-2 h-2 rounded-full bg-primary animate-pulse"></span>
-            <span>Permanent Awake Status: ACTIVE</span>
+        <!-- Windows Notification Mirror Setting -->
+        <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 border border-outline-variant/30 flex items-center justify-between gap-4">
+          <div class="flex flex-col gap-1">
+            <span class="text-xs font-semibold text-on-surface flex items-center gap-1.5">
+              <span class="material-symbols-outlined text-[16px] text-primary">notifications_active</span>
+              Mirror Windows Notifications
+            </span>
+            <p class="text-[11px] text-on-surface-variant leading-relaxed">
+              Forward Windows 11 Action Center app notifications to this phone in real time (Unlock/Battery alerts always stay active).
+            </p>
           </div>
+          <label class="relative inline-flex items-center cursor-pointer shrink-0">
+            <input type="checkbox" id="toast-mirror-toggle" class="sr-only peer" checked onchange="toggleToastMirrorPref(this.checked)"/>
+            <div class="w-11 h-6 bg-surface-container-high peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-primary"></div>
+          </label>
+        </div>
+
+        <!-- Power, Battery & Background Reliability Card (Phase 2) -->
+        <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 border border-outline-variant/30 flex flex-col gap-3.5">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold tracking-wider uppercase text-on-surface-variant">Battery &amp; Connection Mode</span>
+            <span id="battery-exempt-badge" class="px-2.5 py-0.5 rounded-full bg-surface-container text-on-surface-variant text-[10px] font-bold">Checking...</span>
+          </div>
+          <div class="grid grid-cols-3 gap-2">
+            <button type="button" data-power="balanced" onclick="setPowerModeUi('balanced')" class="power-mode-btn py-2.5 px-2 rounded-xl bg-primary text-on-primary text-[11px] font-semibold text-center transition-all">Balanced · 4m</button>
+            <button type="button" data-power="instant" onclick="setPowerModeUi('instant')" class="power-mode-btn py-2.5 px-2 rounded-xl bg-surface-container text-on-surface-variant text-[11px] font-semibold text-center transition-all">Instant · 25s</button>
+            <button type="button" data-power="battery_saver" onclick="setPowerModeUi('battery_saver')" class="power-mode-btn py-2.5 px-2 rounded-xl bg-surface-container text-on-surface-variant text-[11px] font-semibold text-center transition-all">Manual / Wake</button>
+          </div>
+          <p class="text-[11px] text-on-surface-variant leading-relaxed">
+            Balanced uses 4-minute keepalives (~12x fewer cellular radio wakeups than Instant). Allow Unrestricted Battery &amp; OEM Autostart on POCO/Xiaomi so background approvals survive screen lock.
+          </p>
+          <div class="grid grid-cols-2 gap-2.5">
+            <button type="button" onclick="requestBatteryExemptionUi()" class="py-2.5 px-3 rounded-full bg-surface-container hover:bg-primary hover:text-on-primary text-[11px] font-semibold text-on-surface transition-colors">Allow Battery Exempt</button>
+            <button type="button" onclick="openOemAutostartUi()" class="py-2.5 px-3 rounded-full bg-surface-container hover:bg-primary hover:text-on-primary text-[11px] font-semibold text-on-surface transition-colors">OEM Autostart</button>
+          </div>
+        </div>
+
+        <!-- Cryptographic Protocol Status -->
+        <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 border border-outline-variant/30 flex flex-col gap-2">
+          <span class="text-[11px] font-semibold tracking-wider uppercase text-on-surface-variant">End-to-End Trust Core (Phase 2)</span>
+          <p class="text-xs text-on-surface-variant leading-relaxed">
+            Relay auth uses ECDSA / Ed25519; all command payloads, stats, and live BRMS video frames use X25519 + XChaCha20-Poly1305 AEAD ciphertext, monotonic anti-replay, 8s fast receipt defer, and Biometric CryptoObject signing.
+          </p>
         </div>
       </div>
     </div>
 
   </main>
+
+  <!-- SAS 6-Digit Pairing Confirmation Modal -->
+  <div id="pairing-sas-modal" class="hidden fixed inset-0 z-50 bg-on-surface/50 backdrop-blur-sm items-center justify-center p-5">
+    <div class="w-full max-w-sm rounded-3xl bg-surface-container-lowest p-6 shadow-xl border border-outline-variant/40 flex flex-col items-center text-center gap-4">
+      <div class="w-12 h-12 rounded-2xl bg-primary-fixed text-on-primary-fixed flex items-center justify-center">
+        <span class="material-symbols-outlined text-[24px]">verified_user</span>
+      </div>
+      <div>
+        <h3 class="font-headline text-xl font-semibold text-on-surface">Verify Security Code</h3>
+        <p class="text-xs text-on-surface-variant mt-1">Confirm this exact 6-digit code matches <span id="sas-desktop-name" class="font-semibold text-on-surface">your PC</span>:</p>
+      </div>
+      <div id="sas-code-display" class="w-full py-4 rounded-2xl bg-surface-container-low font-mono text-3xl font-bold tracking-[0.25em] text-primary border border-outline-variant/30">
+        000 000
+      </div>
+      <div class="text-[10px] font-mono text-on-surface-variant">
+        Desktop FP: <span id="sas-desktop-fp" class="text-on-surface font-semibold">-</span>
+      </div>
+      <div class="grid grid-cols-2 gap-3 w-full pt-1">
+        <button type="button" onclick="abortPairingSasUi()" class="py-3 rounded-full bg-surface-container text-on-surface text-xs font-semibold">Abort</button>
+        <button type="button" onclick="confirmPairingSasUi()" class="py-3 rounded-full bg-primary text-on-primary text-xs font-semibold shadow-sm">Confirm Matches</button>
+      </div>
+    </div>
+  </div>
 
   <!-- ======================================================== -->
   <!-- BOTTOM FLOATING NAVIGATION BAR -->
@@ -1143,14 +1176,29 @@
         }
       }, 1400);
 
-      if (window.Android && typeof window.Android.getRelayHost === 'function') {
-        const savedHost = window.Android.getRelayHost();
-        if (savedHost) {
+      if (window.Android) {
+        if (typeof window.Android.getRelayHost === 'function') {
+          const savedHost = window.Android.getRelayHost();
           const hostInput = document.getElementById('relay-host-input');
-          if (hostInput) hostInput.value = savedHost;
+          if (hostInput) hostInput.value = savedHost || '';
           const authHost = document.getElementById('auth-relay-host');
-          if (authHost) authHost.textContent = savedHost;
+          if (authHost) authHost.textContent = savedHost || 'Not configured';
         }
+        if (typeof window.Android.getRelayAuthToken === 'function') {
+          const savedTok = window.Android.getRelayAuthToken();
+          const tokInput = document.getElementById('token-val');
+          if (tokInput) tokInput.value = savedTok || '';
+        }
+        if (typeof window.Android.getDeviceId === 'function') {
+          const devEl = document.getElementById('device-id-input');
+          if (devEl) devEl.value = window.Android.getDeviceId() || '';
+        }
+        if (typeof window.Android.getPeerDesktopId === 'function') {
+          const peerEl = document.getElementById('peer-id-input');
+          if (peerEl) peerEl.value = window.Android.getPeerDesktopId() || '';
+        }
+        refreshPairingInfoUi();
+        refreshPendingApprovalsQueue();
       }
 
       initSlideToAuthorize();
@@ -1238,67 +1286,6 @@
       document.getElementById('inspect-modal').classList.replace('flex', 'hidden');
     }
 
-    function openUnlockModal() {
-      if (window.Android && window.Android.vibrate) window.Android.vibrate(15);
-      const modal = document.getElementById('unlock-modal');
-      modal.classList.replace('hidden', 'flex');
-      
-      if (window.Android && window.Android.getSavedPin) {
-        const saved = window.Android.getSavedPin();
-        if (saved) {
-          document.getElementById('unlock-pin-input').value = saved;
-          document.getElementById('remember-pin-chk').checked = true;
-        }
-      }
-    }
-
-    function closeUnlockModal() {
-      if (window.Android && window.Android.vibrate) window.Android.vibrate(15);
-      document.getElementById('unlock-modal').classList.replace('flex', 'hidden');
-    }
-
-    function togglePinVisibility() {
-      const input = document.getElementById('unlock-pin-input');
-      const btn = document.getElementById('toggle-pin-btn');
-      if (input.type === 'password') {
-        input.type = 'text';
-        btn.textContent = 'Hide';
-      } else {
-        input.type = 'password';
-        btn.textContent = 'Reveal';
-      }
-    }
-
-    function triggerBiometricUnlock() {
-      if (window.Android && window.Android.vibrate) window.Android.vibrate(20);
-      const pin = document.getElementById('unlock-pin-input').value.trim();
-      const remember = document.getElementById('remember-pin-chk').checked;
-      if (window.Android && window.Android.saveSavedPin) {
-        window.Android.saveSavedPin(remember ? pin : '');
-      }
-
-      if (window.Android && window.Android.unlockWithBiometrics) {
-        window.Android.unlockWithBiometrics(pin);
-      } else {
-        triggerDirectUnlock();
-      }
-    }
-
-    function triggerDirectUnlock() {
-      if (window.Android && window.Android.vibrate) window.Android.vibrate(30);
-      const pin = document.getElementById('unlock-pin-input').value.trim();
-      const remember = document.getElementById('remember-pin-chk').checked;
-      if (window.Android && window.Android.saveSavedPin) {
-        window.Android.saveSavedPin(remember ? pin : '');
-      }
-
-      if (window.Android && window.Android.unlockLaptopDirect) {
-        window.Android.unlockLaptopDirect(pin);
-      }
-      closeUnlockModal();
-      appendTerminal('> Workstation unlock command dispatched.');
-    }
-
     function wakeDisplayAction() {
       if (window.Android && window.Android.vibrate) window.Android.vibrate(25);
       if (window.Android && window.Android.wakeDisplay) {
@@ -1306,11 +1293,6 @@
       }
       appendTerminal('> Workstation display wake triggered.');
     }
-
-    window.onUnlockSuccess = function() {
-      closeUnlockModal();
-      appendTerminal('> ✅ Workstation unlocked via biometric confirmation.');
-    };
 
     function toggleTopologyDrawer() {
       if (window.Android && window.Android.vibrate) window.Android.vibrate(15);
@@ -1430,7 +1412,11 @@
 
     async function testPingHost() {
       if (window.Android && window.Android.vibrate) window.Android.vibrate(20);
-      const rawHost = (document.getElementById('relay-host-input')?.value || '').trim() || 'gintama-remote-desktop.onrender.com';
+      const rawHost = (document.getElementById('relay-host-input')?.value || '').trim();
+      if (!rawHost) {
+        appendTerminal('> Set a Cloud Relay host in Settings first.');
+        return;
+      }
       const baseHttp = rawHost.startsWith('http://') || rawHost.startsWith('https://')
         ? rawHost.replace(/\/+$/, '')
         : ((rawHost.includes('localhost') || rawHost.includes('127.0.0.1') || rawHost.includes(':')) ? 'http://' + rawHost : 'https://' + rawHost);
@@ -1467,13 +1453,13 @@
       window.addEventListener('resize', updateBounds);
 
       function onStart(pageX) {
-        if (authorized) return;
+        if (authorized || isApprovalInactive()) return;
         isDragging = true;
         startX = pageX - currentX;
       }
 
       function onMove(pageX) {
-        if (!isDragging || authorized) return;
+        if (!isDragging || authorized || isApprovalInactive()) return;
         currentX = Math.max(0, Math.min(pageX - startX, maxSlide));
         thumb.style.transform = `translateX(${currentX}px)`;
         fill.style.width = `${currentX + 56}px`;
@@ -1497,21 +1483,47 @@
         isDragging = false;
         thumb.style.transform = `translateX(${maxSlide}px)`;
         fill.style.width = '100%';
-        prompt.textContent = 'Authorized';
+        prompt.textContent = 'Sign with Hardware Key...';
         prompt.style.opacity = '1';
         prompt.classList.add('text-primary');
-        thumbIcon.textContent = 'check';
+        thumbIcon.textContent = 'fingerprint';
 
         if (window.Android && window.Android.vibrate) window.Android.vibrate(60);
         if (window.Android && window.Android.sendDecision) {
           window.Android.sendDecision(currentRid, 'allow');
         }
-        appendTerminal(`> Command ${currentRid} APPROVED by handheld.`);
-
-        setTimeout(() => {
-          prompt.textContent = 'Handshake Complete';
-        }, 1200);
       }
+
+      window.onApprovalReset = function() {
+        resetSlider();
+      };
+
+      window.onApprovalAck = function(rid, state) {
+        removeApprovalFromQueue(rid);
+        if (rid && rid !== currentRid) return;
+        if (state === 'accepted') {
+          prompt.textContent = 'Confirmed by Desktop';
+          thumbIcon.textContent = 'check';
+          appendTerminal(`> Request ${currentRid.slice(0, 12)} signed & acknowledged.`);
+        } else {
+          prompt.textContent = `Rejected (${state})`;
+          prompt.classList.add('text-error');
+          appendTerminal(`> Request ${currentRid.slice(0, 12)} NOT applied (${state}).`);
+        }
+        setTimeout(() => showNextQueuedOrIdle(), 1100);
+      };
+
+      window.onApprovalExpired = function(rid) {
+        removeApprovalFromQueue(rid);
+        if (rid && rid !== currentRid) return;
+        authorized = true;
+        prompt.textContent = 'Expired · Reverted Locally';
+        prompt.classList.add('text-error');
+        thumb.style.transform = 'translateX(0px)';
+        fill.style.width = '0px';
+        appendTerminal(`> Request ${String(rid || '').slice(0, 12)} expired.`);
+        setTimeout(() => showNextQueuedOrIdle(), 1000);
+      };
 
       window.resetSlider = function() {
         authorized = false;
@@ -1520,9 +1532,9 @@
         thumb.style.transform = 'translateX(0px)';
         fill.style.width = '56px';
         prompt.style.opacity = '1';
-        prompt.textContent = 'Slide to Authorize';
+        prompt.textContent = isApprovalInactive() ? 'No Active Request' : 'Slide to Authorize';
         prompt.classList.remove('text-primary', 'text-error');
-        thumbIcon.textContent = 'arrow_forward';
+        thumbIcon.textContent = isApprovalInactive() ? 'hourglass_empty' : 'arrow_forward';
       };
 
       thumb.addEventListener('touchstart', (e) => onStart(e.touches[0].pageX), { passive: true });
@@ -1534,11 +1546,11 @@
       window.addEventListener('mouseup', onEnd);
 
       document.getElementById('decline-btn').addEventListener('click', () => {
-        if (authorized) return;
+        if (authorized || isApprovalInactive()) return;
         authorized = true;
         isDragging = false;
         if (window.Android && window.Android.vibrate) window.Android.vibrate(80);
-        prompt.textContent = 'Authorization Declined';
+        prompt.textContent = 'Sending Deny...';
         prompt.classList.add('text-error');
         thumb.style.transform = 'translateX(0px)';
         fill.style.width = '0px';
@@ -1607,13 +1619,17 @@
 
     function saveAndReconnectRelay() {
       if (window.Android && window.Android.vibrate) window.Android.vibrate(35);
-      const input = document.getElementById('relay-host-input').value.trim();
+      const host = (document.getElementById('relay-host-input')?.value || '').trim();
+      const token = (document.getElementById('token-val')?.value || '').trim();
+      const devId = (document.getElementById('device-id-input')?.value || '').trim();
+      const peerId = (document.getElementById('peer-id-input')?.value || '').trim();
+
       const authHost = document.getElementById('auth-relay-host');
-      if (authHost) authHost.textContent = input || 'gintama-remote-desktop.onrender.com';
+      if (authHost) authHost.textContent = host || 'Not configured';
       if (window.Android && window.Android.saveSettings) {
-        window.Android.saveSettings(input);
+        window.Android.saveSettings(host, token, devId, peerId);
       }
-      appendTerminal(`> Saved host: Reconnecting to ${input}...`);
+      appendTerminal(`> Saved relay config & authenticating connection to ${host || '(none)'}...`);
     }
 
     function appendTerminal(line) {
@@ -1689,22 +1705,114 @@
       });
     }
 
-    // Native Bridge Callbacks
-    window.onApprovalRequest = function(item) {
-      if (window.Android && window.Android.vibrate) window.Android.vibrate(60);
+    let approvalQueue = [];
+    let currentApprovalDeadlinePerf = 0;
+    let countdownTicker = null;
+
+    function isApprovalInactive() {
+      if (!currentRid || currentRid === 'demo_01') return true;
+      if (currentApprovalDeadlinePerf > 0 && performance.now() > currentApprovalDeadlinePerf) return true;
+      return false;
+    }
+
+    function updateApprovalCountdownUi() {
+      const pill = document.getElementById('card-countdown-pill');
+      const lbl = document.getElementById('card-timeout-label');
+      if (!currentRid || currentRid === 'demo_01') {
+        if (pill) pill.textContent = 'Idle';
+        return;
+      }
+      const remMs = Math.max(0, currentApprovalDeadlinePerf - performance.now());
+      const secs = Math.ceil(remMs / 1000);
+      if (pill) {
+        pill.textContent = secs > 0 ? `${secs}s` : 'Expired';
+        pill.className = secs <= 15
+          ? 'px-2.5 py-1 rounded-full bg-error-container text-error text-[11px] font-mono font-bold'
+          : 'px-2.5 py-1 rounded-full bg-surface-container text-on-surface-variant text-[11px] font-mono font-semibold';
+      }
+      if (lbl) lbl.textContent = `${secs}s monotonic remaining`;
+      if (remMs <= 0 && window.onApprovalExpired) {
+        window.onApprovalExpired(currentRid);
+      }
+    }
+
+    function updateQueueBadgeUi() {
+      const btn = document.getElementById('queue-cycle-btn');
+      if (!btn) return;
+      if (approvalQueue.length > 1) {
+        const idx = Math.max(0, approvalQueue.findIndex(x => x.rid === currentRid));
+        btn.textContent = `${idx + 1} of ${approvalQueue.length} ↻`;
+        btn.classList.remove('hidden');
+      } else {
+        btn.classList.add('hidden');
+      }
+    }
+
+    function removeApprovalFromQueue(rid) {
+      if (!rid) return;
+      approvalQueue = approvalQueue.filter(x => x.rid !== rid);
+      updateQueueBadgeUi();
+    }
+
+    function showNextQueuedOrIdle() {
+      if (approvalQueue.length > 0) {
+        renderApprovalCard(approvalQueue[approvalQueue.length - 1]);
+      } else {
+        currentRid = 'demo_01';
+        currentApprovalDeadlinePerf = 0;
+        if (countdownTicker) { clearInterval(countdownTicker); countdownTicker = null; }
+        document.getElementById('card-command-text').textContent = 'Waiting for Antigravity request...';
+        document.getElementById('card-agent-badge').textContent = 'Standby';
+        document.getElementById('card-rid').textContent = '-';
+        document.getElementById('card-cwd').textContent = '-';
+        const dEl = document.getElementById('card-digest');
+        if (dEl) dEl.textContent = '-';
+        updateApprovalCountdownUi();
+        updateQueueBadgeUi();
+        if (window.resetSlider) window.resetSlider();
+      }
+    }
+
+    function cycleApprovalQueue() {
+      if (approvalQueue.length <= 1) return;
+      const idx = approvalQueue.findIndex(x => x.rid === currentRid);
+      const next = approvalQueue[(idx + 1) % approvalQueue.length];
+      renderApprovalCard(next);
+    }
+
+    function refreshPendingApprovalsQueue() {
+      if (!(window.Android && window.Android.getPendingApprovalsJson)) return;
+      try {
+        const parsed = JSON.parse(window.Android.getPendingApprovalsJson() || '[]');
+        approvalQueue = Array.isArray(parsed) ? parsed.filter(x => (x.remaining_ms || 0) > 0) : [];
+        if (approvalQueue.length > 0) {
+          renderApprovalCard(approvalQueue[approvalQueue.length - 1]);
+        }
+      } catch (e) {}
+    }
+
+    function renderApprovalCard(item) {
       currentRid = item.rid || 'req_01';
-      document.getElementById('card-command-text').textContent = item.command || 'echo ...';
+      const remMs = Number(item.remaining_ms || 120000);
+      currentApprovalDeadlinePerf = performance.now() + remMs;
+      item._deadlinePerf = currentApprovalDeadlinePerf;
+
+      document.getElementById('card-command-text').textContent = item.command || JSON.stringify(item.args || {});
       document.getElementById('card-agent-badge').textContent = item.tool || 'run_command';
       document.getElementById('card-rid').textContent = currentRid;
-      document.getElementById('card-cwd').textContent = item.cwd || 'workspace';
-      
+      document.getElementById('card-cwd').textContent = item.cwd || item.workspace || 'workspace';
+      const dEl = document.getElementById('card-digest');
+      if (dEl) dEl.textContent = item.digest || '-';
+
       const inspectData = {
-        agent: "google-antigravity",
-        tool: item.tool || "run_command",
-        command: item.command || "",
+        agent: 'google-antigravity',
+        tool: item.tool || 'run_command',
+        command: item.command || '',
+        args: item.args || {},
         rid: currentRid,
-        cwd: item.cwd || "",
-        sandboxed: true
+        cwd: item.cwd || '',
+        digest_sha256: item.digest || '',
+        checkpoint: 'PreToolUse (cryptographic decision binding)'
       };
       const inspectPre = document.getElementById('inspect-json');
       if (inspectPre) {
@@ -1714,9 +1822,22 @@
         inspectPre.appendChild(codeEl);
       }
 
-      resetSlider();
+      if (!countdownTicker) {
+        countdownTicker = setInterval(updateApprovalCountdownUi, 500);
+      }
+      updateApprovalCountdownUi();
+      updateQueueBadgeUi();
+      if (window.resetSlider) window.resetSlider();
+    }
+
+    // Native Bridge Callbacks
+    window.onApprovalRequest = function(item) {
+      if (window.Android && window.Android.vibrate) window.Android.vibrate(60);
+      approvalQueue = approvalQueue.filter(x => x.rid !== item.rid);
+      approvalQueue.push(item);
+      renderApprovalCard(item);
       switchTab('authorize');
-      appendTerminal(`> 🚨 Incoming tool approval [${currentRid}]: ${item.command}`);
+      appendTerminal(`> 🚨 Approval [${String(item.rid).slice(0, 12)}]: ${item.command}`);
     };
 
     window.onAppsList = function(apps) {
@@ -1728,65 +1849,104 @@
     let latestScreenshotUrl = '';
     let latestPcClipboard = '';
     let isLivePeekActive = false;
-    let livePeekTimer = null;
-    let livePeekInFlight = false;
 
-    function triggerNextPeekFrame() {
-      if (!isLivePeekActive || livePeekInFlight) return;
-      livePeekInFlight = true;
-      if (window.Android && window.Android.peekScreen) {
-        window.Android.peekScreen();
+    function startScreenStream() {
+      if (!(window.Android && window.Android.startLiveStream)) {
+        captureDesktopSnapshot();
+        return;
       }
-      // Watchdog fallback in case a frame drops
-      livePeekTimer = setTimeout(() => {
-        if (livePeekInFlight) {
-          livePeekInFlight = false;
-          triggerNextPeekFrame();
+      const streamUrl = window.Android.startLiveStream('screen');
+      if (!streamUrl) return;
+
+      isLivePeekActive = true;
+      const cacheBustUrl = streamUrl + (streamUrl.includes('?') ? '&' : '?') + 't=' + Date.now();
+      const img = document.getElementById('snapshot-img');
+      const placeholder = document.getElementById('snapshot-placeholder');
+      const btn = document.getElementById('peek-toggle-btn');
+      const badge = document.getElementById('peek-badge');
+      const fpsBadge = document.getElementById('screen-live-fps');
+      const age = document.getElementById('snapshot-age');
+
+      if (img) {
+        img.src = cacheBustUrl;
+        img.style.display = 'block';
+      }
+      if (placeholder) placeholder.style.display = 'none';
+      if (btn) {
+        btn.classList.remove('bg-surface-container', 'text-on-surface');
+        btn.classList.add('bg-red-600', 'text-white', 'shadow-md');
+        btn.innerHTML = `<span class="material-symbols-outlined text-[16px] animate-pulse">videocam</span><span>Live Stream: ON</span>`;
+      }
+      if (badge) badge.classList.remove('hidden');
+      if (fpsBadge) fpsBadge.textContent = 'LIVE • CONNECTING';
+      if (age) age.textContent = 'Streaming continuous video';
+
+      const lightbox = document.getElementById('screenshot-lightbox');
+      const modalImg = document.getElementById('lightbox-img');
+      if (lightbox && lightbox.classList.contains('flex') && modalImg) {
+        modalImg.src = cacheBustUrl + '&lb=1';
+      }
+      if (window.Android && window.Android.vibrate) window.Android.vibrate(25);
+      appendTerminal('> 🎥 Continuous Desktop Video Stream started.');
+    }
+
+    function stopScreenStream(silent) {
+      if (isLivePeekActive && window.Android && window.Android.getLatestStreamSnapshot) {
+        const b64 = window.Android.getLatestStreamSnapshot('screen');
+        if (b64) {
+          latestScreenshotUrl = 'data:image/jpeg;base64,' + b64;
         }
-      }, 5000);
+      }
+      isLivePeekActive = false;
+      if (window.Android && window.Android.stopLiveStream) {
+        window.Android.stopLiveStream('screen');
+      }
+
+      const img = document.getElementById('snapshot-img');
+      const placeholder = document.getElementById('snapshot-placeholder');
+      if (img) {
+        if (latestScreenshotUrl) {
+          img.src = latestScreenshotUrl;
+          img.style.display = 'block';
+          if (placeholder) placeholder.style.display = 'none';
+        } else {
+          img.src = '';
+          img.style.display = 'none';
+          if (placeholder) placeholder.style.display = 'flex';
+        }
+      }
+      const btn = document.getElementById('peek-toggle-btn');
+      const badge = document.getElementById('peek-badge');
+      const age = document.getElementById('snapshot-age');
+      if (btn) {
+        btn.classList.remove('bg-red-600', 'text-white', 'shadow-md');
+        btn.classList.add('bg-surface-container', 'text-on-surface');
+        btn.innerHTML = `<span class="material-symbols-outlined text-[16px]">videocam</span><span>Live Stream: OFF</span>`;
+      }
+      if (badge) badge.classList.add('hidden');
+      if (age && !silent) age.textContent = 'Paused • ' + new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+      if (!silent) appendTerminal('> ⏹️ Continuous Desktop Stream stopped.');
     }
 
     function toggleLivePeek() {
-      isLivePeekActive = !isLivePeekActive;
-      const btn = document.getElementById('peek-toggle-btn');
-      const badge = document.getElementById('peek-badge');
-
       if (isLivePeekActive) {
-        if (btn) {
-          btn.classList.remove('bg-surface-container', 'text-on-surface');
-          btn.classList.add('bg-red-600', 'text-white', 'shadow-md');
-          btn.innerHTML = `<span class="material-symbols-outlined text-[16px] animate-pulse">videocam</span><span>Live Peek: ON</span>`;
-        }
-        if (badge) badge.classList.remove('hidden');
-        if (window.Android && window.Android.vibrate) window.Android.vibrate(30);
-
-        livePeekInFlight = false;
-        triggerNextPeekFrame();
-        appendTerminal('> 🔴 Live Screen Peek activated (chained stream).');
+        stopScreenStream(false);
       } else {
-        if (livePeekTimer) {
-          clearTimeout(livePeekTimer);
-          livePeekTimer = null;
-        }
-        livePeekInFlight = false;
-        if (btn) {
-          btn.classList.remove('bg-red-600', 'text-white', 'shadow-md');
-          btn.classList.add('bg-surface-container', 'text-on-surface');
-          btn.innerHTML = `<span class="material-symbols-outlined text-[16px]">videocam</span><span>Live Peek: OFF</span>`;
-        }
-        if (badge) badge.classList.add('hidden');
-        appendTerminal('> ⏹️ Live Screen Peek stopped.');
+        startScreenStream();
       }
     }
 
     function openScreenshotLightbox() {
-      if (!latestScreenshotUrl) {
-        captureDesktopSnapshot();
-      }
       const modal = document.getElementById('screenshot-lightbox');
       const modalImg = document.getElementById('lightbox-img');
       if (modal && modalImg) {
-        if (latestScreenshotUrl) modalImg.src = latestScreenshotUrl;
+        if (isLivePeekActive && window.Android && window.Android.getStreamUrl) {
+          const url = window.Android.getStreamUrl('screen');
+          if (url) modalImg.src = url + '&t=' + Date.now() + '&lb=1';
+        } else {
+          if (!latestScreenshotUrl) captureDesktopSnapshot();
+          if (latestScreenshotUrl) modalImg.src = latestScreenshotUrl;
+        }
         modal.classList.remove('hidden');
         modal.classList.add('flex');
       }
@@ -1794,6 +1954,10 @@
 
     function closeScreenshotLightbox() {
       const modal = document.getElementById('screenshot-lightbox');
+      const modalImg = document.getElementById('lightbox-img');
+      if (modalImg && modalImg.src && modalImg.src.startsWith('http://127.0.0.1')) {
+        modalImg.src = latestScreenshotUrl || '';
+      }
       if (modal) {
         modal.classList.add('hidden');
         modal.classList.remove('flex');
@@ -1801,12 +1965,20 @@
     }
 
     function saveCurrentScreenshot() {
-      if (!latestScreenshotUrl) return;
+      let dataUrl = latestScreenshotUrl;
+      if (isLivePeekActive && window.Android && window.Android.getLatestStreamSnapshot) {
+        const b64 = window.Android.getLatestStreamSnapshot('screen');
+        if (b64) {
+          dataUrl = 'data:image/jpeg;base64,' + b64;
+          latestScreenshotUrl = dataUrl;
+        }
+      }
+      if (!dataUrl) return;
       if (window.Android && window.Android.saveScreenshotToGallery) {
-        window.Android.saveScreenshotToGallery(latestScreenshotUrl);
+        window.Android.saveScreenshotToGallery(dataUrl);
       } else {
         const a = document.createElement('a');
-        a.href = latestScreenshotUrl;
+        a.href = dataUrl;
         a.download = `desktop_screenshot_${Date.now()}.jpg`;
         a.click();
       }
@@ -1816,10 +1988,10 @@
     // Sentry Guard & Stealth Cam Controller
     // ==========================================
     let isSentryArmed = false;
-    let camStreamTimer = null;
-    let camWatchdogTimer = null;
+    let latestCamFrameUrl = '';
     let isCamStreaming = false;
     let isCamInFlight = false;
+    let camWatchdogTimer = null;
 
     function toggleSentryGuard() {
       const badgeText = document.getElementById('sentry-badge-text');
@@ -1871,14 +2043,91 @@
       }
     }
 
+    function onCamFrameLoaded() {
+      const spinner = document.getElementById('cam-spinner');
+      const img = document.getElementById('cam-peek-img');
+      if (spinner) spinner.classList.add('hidden');
+      if (img) {
+        img.classList.remove('hidden');
+        img.style.opacity = '1';
+      }
+    }
+
+    function startCamStream() {
+      if (!(window.Android && window.Android.startLiveStream)) {
+        requestSingleCamFrame();
+        return;
+      }
+      const streamUrl = window.Android.startLiveStream('camera');
+      if (!streamUrl) return;
+
+      isCamStreaming = true;
+      const spinner = document.getElementById('cam-spinner');
+      const img = document.getElementById('cam-peek-img');
+      const btn = document.getElementById('cam-stream-btn');
+      const label = document.getElementById('cam-stream-label');
+      const badge = document.getElementById('cam-live-fps-badge');
+
+      if (spinner) spinner.classList.remove('hidden');
+      if (img) {
+        // Keep in layout so Chromium immediately connects to the MJPEG stream
+        img.classList.remove('hidden');
+        img.style.opacity = '0';
+        img.src = streamUrl + (streamUrl.includes('?') ? '&' : '?') + 't=' + Date.now();
+      }
+      if (btn) {
+        btn.classList.remove('bg-white/15');
+        btn.classList.add('bg-emerald-600');
+      }
+      if (label) label.textContent = 'Live Stream: ON';
+      if (badge) badge.textContent = 'CONNECTING';
+      appendTerminal('> 📷 Continuous Stealth Camera Video Stream started.');
+    }
+
+    function stopCamStream(clearImg) {
+      if (isCamStreaming && window.Android && window.Android.getLatestStreamSnapshot) {
+        const b64 = window.Android.getLatestStreamSnapshot('camera');
+        if (b64) latestCamFrameUrl = 'data:image/jpeg;base64,' + b64;
+      }
+      isCamStreaming = false;
+      isCamInFlight = false;
+      clearTimeout(camWatchdogTimer);
+      if (window.Android && window.Android.stopLiveStream) {
+        window.Android.stopLiveStream('camera');
+      }
+
+      const img = document.getElementById('cam-peek-img');
+      const spinner = document.getElementById('cam-spinner');
+      const btn = document.getElementById('cam-stream-btn');
+      const label = document.getElementById('cam-stream-label');
+      const badge = document.getElementById('cam-live-fps-badge');
+
+      if (spinner) spinner.classList.add('hidden');
+      if (img) {
+        if (clearImg) {
+          img.src = '';
+          img.classList.add('hidden');
+        } else if (latestCamFrameUrl) {
+          img.src = latestCamFrameUrl;
+          img.style.opacity = '1';
+          img.classList.remove('hidden');
+        }
+      }
+      if (btn) {
+        btn.classList.remove('bg-emerald-600');
+        btn.classList.add('bg-white/15');
+      }
+      if (label) label.textContent = 'Start Live Stream';
+      if (badge) badge.textContent = 'PAUSED';
+    }
+
     function openStealthCamView() {
       const modal = document.getElementById('cam-peek-lightbox');
       if (modal) {
         modal.classList.remove('hidden');
         modal.classList.add('flex');
       }
-      isCamInFlight = false;
-      requestSingleCamFrame();
+      startCamStream();
     }
 
     function closeStealthCamView() {
@@ -1887,7 +2136,7 @@
         modal.classList.add('hidden');
         modal.classList.remove('flex');
       }
-      stopCamStream();
+      stopCamStream(true);
     }
 
     function requestSingleCamFrame() {
@@ -1903,61 +2152,174 @@
       }
       clearTimeout(camWatchdogTimer);
       camWatchdogTimer = setTimeout(() => {
-        if (isCamInFlight) {
-          isCamInFlight = false;
-          if (spinner) spinner.classList.add('hidden');
-          if (isCamStreaming) {
-            requestSingleCamFrame();
-          }
-        }
+        isCamInFlight = false;
+        if (spinner) spinner.classList.add('hidden');
       }, 9000);
     }
 
     function toggleCamLiveStream() {
       if (isCamStreaming) {
-        stopCamStream();
+        stopCamStream(false);
       } else {
-        isCamStreaming = true;
-        const btn = document.getElementById('cam-stream-btn');
-        const label = document.getElementById('cam-stream-label');
-        if (btn) btn.classList.replace('bg-white/15', 'bg-emerald-600');
-        if (label) label.textContent = 'Streaming Live';
-        isCamInFlight = false;
-        requestSingleCamFrame();
+        startCamStream();
       }
     }
 
-    function stopCamStream() {
-      isCamStreaming = false;
-      isCamInFlight = false;
-      clearTimeout(camStreamTimer);
-      clearTimeout(camWatchdogTimer);
-      camStreamTimer = null;
-      const btn = document.getElementById('cam-stream-btn');
-      const label = document.getElementById('cam-stream-label');
-      if (btn) btn.classList.replace('bg-emerald-600', 'bg-white/15');
-      if (label) label.textContent = 'Auto-Refresh (Live)';
+    function saveCurrentCamSnapshot() {
+      let dataUrl = latestCamFrameUrl;
+      if (isCamStreaming && window.Android && window.Android.getLatestStreamSnapshot) {
+        const b64 = window.Android.getLatestStreamSnapshot('camera');
+        if (b64) {
+          dataUrl = 'data:image/jpeg;base64,' + b64;
+          latestCamFrameUrl = dataUrl;
+        }
+      }
+      if (!dataUrl) {
+        requestSingleCamFrame();
+        return;
+      }
+      if (window.Android && window.Android.saveScreenshotToGallery) {
+        window.Android.saveScreenshotToGallery(dataUrl);
+      }
     }
 
     window.onCamPeek = function(dataUrl) {
       isCamInFlight = false;
       clearTimeout(camWatchdogTimer);
+      latestCamFrameUrl = dataUrl;
       const img = document.getElementById('cam-peek-img');
       const spinner = document.getElementById('cam-spinner');
       if (spinner) spinner.classList.add('hidden');
       if (img) {
         img.src = dataUrl;
+        img.style.opacity = '1';
         img.classList.remove('hidden');
-      }
-      if (isCamStreaming) {
-        clearTimeout(camStreamTimer);
-        camStreamTimer = setTimeout(requestSingleCamFrame, 800);
       }
     };
 
+    window.onStreamStats = function(stream, fps) {
+      if (stream === 'screen' && isLivePeekActive) {
+        const fpsBadge = document.getElementById('screen-live-fps');
+        const age = document.getElementById('snapshot-age');
+        if (fpsBadge) fpsBadge.textContent = fps > 0 ? `LIVE • ${fps} FPS` : 'LIVE • BUFFERING';
+        if (age && fps > 0) age.textContent = `Real-time MJPEG (${fps} FPS)`;
+      } else if (stream === 'camera' && isCamStreaming) {
+        const badge = document.getElementById('cam-live-fps-badge');
+        if (badge) badge.textContent = fps > 0 ? `LIVE • ${fps} FPS` : 'CONNECTING';
+        if (fps > 0) {
+          onCamFrameLoaded();
+        }
+      }
+    };
+
+    window.onStreamsPausedByApp = function() {
+      if (isLivePeekActive) stopScreenStream(true);
+      if (isCamStreaming) stopCamStream(true);
+    };
+
+    window.openStealthCamFromIntent = function() {
+      switchTab('controls');
+      setTimeout(openStealthCamView, 150);
+    };
+
+    function escapeHtmlStr(str) {
+      return String(str || '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    const laptopEventsFeedItems = [];
+    function renderLaptopEventsFeed() {
+      const container = document.getElementById('laptop-events-feed');
+      if (!container) return;
+      if (laptopEventsFeedItems.length === 0) {
+        container.innerHTML = `<div class="text-[11px] text-on-surface-variant bg-surface-container-lowest/70 rounded-xl px-3 py-2.5 border border-outline-variant/20">Real-time alerts for PC unlock, battery, and Windows notifications will stream here.</div>`;
+        return;
+      }
+      container.innerHTML = laptopEventsFeedItems.slice(0, 12).map(ev => {
+        const isHigh = ev.kind === 'unlocked' || ev.kind === 'battery_low' || ev.kind === 'remote_connect';
+        const isToast = ev.kind === 'windows_toast';
+        const timeStr = new Date(ev.ts || Date.now()).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+        const badgeColor = isHigh
+          ? 'border-red-500/40 bg-red-500/10'
+          : (isToast ? 'border-primary/25 bg-surface-container-lowest' : 'border-outline-variant/30 bg-surface-container-lowest');
+        return `
+          <div class="rounded-xl px-3 py-2 border ${badgeColor} flex items-start justify-between gap-2">
+            <div class="min-w-0">
+              <div class="text-[11px] font-semibold text-on-surface truncate">${escapeHtmlStr(ev.title)}</div>
+              <div class="text-[10px] text-on-surface-variant truncate">${escapeHtmlStr(ev.body)}</div>
+            </div>
+            <span class="text-[9px] font-mono text-secondary shrink-0 mt-0.5">${timeStr}</span>
+          </div>
+        `;
+      }).join('');
+    }
+
+    function updateLaptopLockBadge(kind) {
+      const badge = document.getElementById('laptop-lock-badge');
+      if (!badge) return;
+      if (kind === 'unlocked' || kind === 'remote_connect' || kind === 'awake') {
+        badge.textContent = 'UNLOCKED';
+        badge.className = 'px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-emerald-500/15 text-emerald-700';
+      } else if (kind === 'locked' || kind === 'sleeping') {
+        badge.textContent = 'LOCKED';
+        badge.className = 'px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-500/15 text-amber-700';
+      }
+    }
+
+    window.onLaptopEvent = function(ev) {
+      if (!ev) return;
+      updateLaptopLockBadge(ev.kind);
+      laptopEventsFeedItems.unshift(ev);
+      if (laptopEventsFeedItems.length > 25) laptopEventsFeedItems.pop();
+      renderLaptopEventsFeed();
+      appendTerminal(`> 🔔 Laptop Event [${ev.kind}]: ${ev.title} — ${ev.body}`);
+    };
+
+    window.onWindowsToast = function(toast) {
+      if (!toast) return;
+      laptopEventsFeedItems.unshift({
+        kind: 'windows_toast',
+        title: `${toast.app || 'Windows'}: ${toast.title || ''}`,
+        body: toast.body || '',
+        ts: toast.ts || Date.now()
+      });
+      if (laptopEventsFeedItems.length > 25) laptopEventsFeedItems.pop();
+      renderLaptopEventsFeed();
+      appendTerminal(`> 💬 Windows Notification [${toast.app}]: ${toast.title}`);
+    };
+
+    function toggleToastMirrorPref(enabled) {
+      if (window.Android && window.Android.setToastMirrorEnabled) {
+        window.Android.setToastMirrorEnabled(Boolean(enabled));
+      }
+      appendTerminal(`> 🔔 Windows notification mirroring ${enabled ? 'enabled' : 'disabled'}.`);
+    }
+
+    function loadRecentLaptopEventsAndPrefs() {
+      const toggle = document.getElementById('toast-mirror-toggle');
+      if (toggle && window.Android && window.Android.isToastMirrorEnabled) {
+        toggle.checked = Boolean(window.Android.isToastMirrorEnabled());
+      }
+      if (window.Android && window.Android.getRecentLaptopEvents) {
+        try {
+          const raw = window.Android.getRecentLaptopEvents();
+          const list = JSON.parse(raw || '[]');
+          if (Array.isArray(list) && list.length > 0) {
+            laptopEventsFeedItems.length = 0;
+            list.forEach(item => laptopEventsFeedItems.push(item));
+            const firstSession = list.find(x => x.kind && x.kind !== 'windows_toast');
+            if (firstSession) updateLaptopLockBadge(firstSession.kind);
+            renderLaptopEventsFeed();
+          }
+        } catch {}
+      }
+    }
+
     window.onActionError = function(errorMsg) {
       isCamInFlight = false;
-      livePeekInFlight = false;
       clearTimeout(camWatchdogTimer);
       const camSpin = document.getElementById('cam-spinner');
       if (camSpin) camSpin.classList.add('hidden');
@@ -1996,11 +2358,6 @@
       }
     }
 
-    function dismissSentryAlertAndUnlock() {
-      closeSentryAlertModal();
-      openUnlockModal();
-    }
-
     function sendTextToPcClipboard() {
       const input = document.getElementById('clipboard-input');
       const text = (input ? input.value : '').trim();
@@ -2012,21 +2369,7 @@
         window.Android.sendClipboardToLaptop(text);
       }
       if (window.Android && window.Android.vibrate) window.Android.vibrate(20);
-      appendTerminal(`> Sent text to PC clipboard: ${text.substring(0, 30)}...`);
-    }
-
-    function pasteTextToPcDirectly() {
-      const input = document.getElementById('clipboard-input');
-      const text = (input ? input.value : '').trim();
-      if (!text) {
-        alert('Please enter or paste text to send to PC');
-        return;
-      }
-      if (window.Android && window.Android.pasteToLaptop) {
-        window.Android.pasteToLaptop(text);
-      }
-      if (window.Android && window.Android.vibrate) window.Android.vibrate(30);
-      appendTerminal(`> Sent & pasted directly into PC active window!`);
+      appendTerminal(`> Sent text to PC clipboard (${text.length} chars).`);
     }
 
     function pasteFromPhoneClipboard() {
@@ -2079,11 +2422,11 @@
 
     window.onScreenshot = function(dataUrl) {
       latestScreenshotUrl = dataUrl;
-      livePeekInFlight = false;
-      clearTimeout(livePeekTimer);
 
       const spinner = document.getElementById('refresh-spinner');
       if (spinner) spinner.classList.remove('animate-spin');
+
+      if (isLivePeekActive) return;
 
       const img = document.getElementById('snapshot-img');
       const placeholder = document.getElementById('snapshot-placeholder');
@@ -2100,13 +2443,9 @@
       }
       if (age) {
         const timeStr = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-        age.textContent = `${isLivePeekActive ? 'Live • ' : ''}${timeStr}`;
+        age.textContent = timeStr;
       }
-      if (!isLivePeekActive) {
-        appendTerminal('> Received new desktop snapshot frame (720p).');
-      } else {
-        livePeekTimer = setTimeout(triggerNextPeekFrame, 1000);
-      }
+      appendTerminal('> Received new desktop snapshot frame (720p).');
     };
 
     function triggerFilePicker() {
@@ -2215,8 +2554,11 @@
       if (stats.battery) {
         const bText = document.getElementById('ctrl-battery-text');
         if (bText) {
-          bText.textContent = `${stats.battery.percentage}% ${stats.battery.isCharging ? '(⚡ Charging)' : ''}`;
+          bText.textContent = `${stats.battery.percentage}% ${stats.battery.isCharging ? '(Charging)' : ''}`;
         }
+      } else {
+        const bText = document.getElementById('ctrl-battery-text');
+        if (bText) bText.textContent = 'Battery N/A';
       }
       if (stats.hostname) {
         const hTitle = document.getElementById('auth-host-title');
@@ -2242,7 +2584,8 @@
       if (stats.memory) {
         const loadPill = document.querySelector('#tab-terminal .grid > div:nth-child(2) span.font-mono');
         if (loadPill) loadPill.textContent = `${stats.memory.usedPct}`;
-        appendTerminal(`> Workstation Stats: RAM ${stats.memory.usedMb}MB / ${stats.memory.totalMb}MB (${stats.memory.usedPct}% used), Battery: ${stats.battery?.percentage || 100}%`);
+        const battStr = stats.battery ? `${stats.battery.percentage}%` : 'N/A';
+        appendTerminal(`> Workstation Stats: RAM ${stats.memory.usedMb}MB / ${stats.memory.totalMb}MB (${stats.memory.usedPct}% used), Battery: ${battStr}`);
       }
     };
 
@@ -2308,11 +2651,177 @@
       };
     }
 
+    // QR + SAS Pairing UI Flow
+    function refreshPairingInfoUi() {
+      if (!(window.Android && window.Android.getPairingInfo)) return;
+      try {
+        const info = JSON.parse(window.Android.getPairingInfo() || '{}');
+        const badge = document.getElementById('pair-status-badge');
+        const nameEl = document.getElementById('pair-desktop-name');
+        const idEl = document.getElementById('pair-desktop-id');
+        const phoneFpEl = document.getElementById('pair-phone-fp');
+        const deskFpEl = document.getElementById('pair-desktop-fp');
+        const authTitle = document.getElementById('auth-host-title');
+        const devEl = document.getElementById('device-id-input');
+        const peerEl = document.getElementById('peer-id-input');
+
+        if (phoneFpEl) phoneFpEl.textContent = info.authFp ? info.authFp.slice(0, 16) + '...' : '-';
+        if (devEl && info.deviceId) devEl.value = info.deviceId;
+        if (peerEl && info.desktopId) peerEl.value = info.desktopId;
+
+        if (info.paired) {
+          if (badge) {
+            badge.textContent = info.e2ee ? 'Paired · E2EE' : 'Paired';
+            badge.className = 'px-2.5 py-1 rounded-full bg-primary/15 text-primary text-[10px] font-bold uppercase';
+          }
+          if (nameEl) nameEl.textContent = info.desktopName || 'Paired Workstation';
+          if (idEl) idEl.textContent = info.desktopId || '-';
+          if (deskFpEl) deskFpEl.textContent = info.desktopFp ? info.desktopFp.slice(0, 16) + '...' : 'pinned';
+          if (authTitle) authTitle.textContent = `${info.desktopName || info.desktopId} · ${info.e2ee ? 'E2EE' : 'Paired'}`;
+        } else {
+          if (badge) {
+            badge.textContent = 'Unpaired';
+            badge.className = 'px-2.5 py-1 rounded-full bg-surface-container text-on-surface-variant text-[10px] font-bold uppercase';
+          }
+          if (nameEl) nameEl.textContent = 'No workstation paired';
+          if (idEl) idEl.textContent = 'Scan desktop QR to bind keys';
+          if (deskFpEl) deskFpEl.textContent = '-';
+        }
+        renderPowerModeUi(info.powerMode || 'balanced', Boolean(info.batteryExempt));
+      } catch (e) {}
+    }
+
+    function renderPowerModeUi(mode, batteryExempt) {
+      document.querySelectorAll('.power-mode-btn').forEach(btn => {
+        if (btn.dataset.power === mode) {
+          btn.classList.add('bg-primary', 'text-on-primary');
+          btn.classList.remove('bg-surface-container', 'text-on-surface-variant');
+        } else {
+          btn.classList.remove('bg-primary', 'text-on-primary');
+          btn.classList.add('bg-surface-container', 'text-on-surface-variant');
+        }
+      });
+      const bEl = document.getElementById('battery-exempt-badge');
+      if (bEl) {
+        bEl.textContent = batteryExempt ? 'Unrestricted' : 'OS Restricted';
+        bEl.className = batteryExempt
+          ? 'px-2.5 py-0.5 rounded-full bg-primary/15 text-primary text-[10px] font-bold'
+          : 'px-2.5 py-0.5 rounded-full bg-error-container text-error text-[10px] font-bold';
+      }
+    }
+
+    function setPowerModeUi(mode) {
+      if (window.Android && window.Android.setPowerMode) {
+        window.Android.setPowerMode(mode);
+      }
+      renderPowerModeUi(mode, window.Android && window.Android.isBatteryOptimizationIgnored ? window.Android.isBatteryOptimizationIgnored() : false);
+      appendTerminal(`> Switched connection power profile -> ${mode}`);
+    }
+
+    function requestBatteryExemptionUi() {
+      if (window.Android && window.Android.requestBatteryExemption) {
+        window.Android.requestBatteryExemption();
+      }
+    }
+
+    function openOemAutostartUi() {
+      if (window.Android && window.Android.openOemAutostartSettings) {
+        window.Android.openOemAutostartSettings();
+      }
+    }
+
+    function startQrScanPairing() {
+      if (window.Android && window.Android.scanQrCode) {
+        window.Android.scanQrCode();
+        appendTerminal('> Launching QR scanner for workstation pairing...');
+      }
+    }
+
+    function startManualUriPairing() {
+      const inp = document.getElementById('pair-uri-input');
+      const uri = (inp ? inp.value : '').trim();
+      if (!uri) {
+        alert('Paste a bridge://pair?... URI first');
+        return;
+      }
+      if (window.Android && window.Android.startPairingFromUri) {
+        window.Android.startPairingFromUri(uri);
+        appendTerminal('> Starting cryptographic pairing handshake...');
+      }
+    }
+
+    function confirmPairingSasUi() {
+      if (window.Android && window.Android.confirmPairingSas) {
+        window.Android.confirmPairingSas();
+      }
+      const modal = document.getElementById('pairing-sas-modal');
+      if (modal) { modal.classList.add('hidden'); modal.classList.remove('flex'); }
+      appendTerminal('> Confirmed 6-digit SAS — finalizing key binding...');
+    }
+
+    function abortPairingSasUi() {
+      if (window.Android && window.Android.abortPairingSas) {
+        window.Android.abortPairingSas();
+      }
+      const modal = document.getElementById('pairing-sas-modal');
+      if (modal) { modal.classList.add('hidden'); modal.classList.remove('flex'); }
+      appendTerminal('> Aborted pairing handshake.');
+    }
+
+    function revokeCurrentPairingUi() {
+      if (!confirm('Revoke cryptographic trust with this workstation?')) return;
+      if (window.Android && window.Android.revokePairing) {
+        window.Android.revokePairing();
+      }
+    }
+
+    window.onPairingSasReady = function(data) {
+      const codeEl = document.getElementById('sas-code-display');
+      const nameEl = document.getElementById('sas-desktop-name');
+      const fpEl = document.getElementById('sas-desktop-fp');
+      const rawSas = String(data.sas || '000000');
+      if (codeEl) codeEl.textContent = rawSas.slice(0, 3) + ' ' + rawSas.slice(3, 6);
+      if (nameEl) nameEl.textContent = data.desktopName || data.desktopId || 'Workstation';
+      if (fpEl) fpEl.textContent = data.desktopFp ? data.desktopFp.slice(0, 16) + '...' : '-';
+      const modal = document.getElementById('pairing-sas-modal');
+      if (modal) {
+        modal.classList.remove('hidden');
+        modal.classList.add('flex');
+      }
+      appendTerminal(`> SAS ready: ${rawSas} (${data.desktopName || data.desktopId})`);
+    };
+
+    window.onPairingBound = function(data) {
+      const modal = document.getElementById('pairing-sas-modal');
+      if (modal) { modal.classList.add('hidden'); modal.classList.remove('flex'); }
+      refreshPairingInfoUi();
+      syncConnectionState();
+      appendTerminal(`> Cryptographically paired with ${data.desktopName || data.desktopId}!`);
+    };
+
+    window.onPairingError = function(err) {
+      const modal = document.getElementById('pairing-sas-modal');
+      if (modal) { modal.classList.add('hidden'); modal.classList.remove('flex'); }
+      appendTerminal(`> Pairing error: ${err}`);
+      alert(err);
+    };
+
+    window.onPairingRevoked = function(peer) {
+      approvalQueue = [];
+      showNextQueuedOrIdle();
+      refreshPairingInfoUi();
+      appendTerminal(`> Pairing revoked (${peer || 'peer'}).`);
+    };
+
     window.addEventListener('load', () => {
+      loadRecentLaptopEventsAndPrefs();
+      refreshPairingInfoUi();
+      refreshPendingApprovalsQueue();
       setTimeout(syncConnectionState, 300);
       setTimeout(syncConnectionState, 1200);
       setTimeout(syncConnectionState, 2500);
       setTimeout(() => {
+        loadRecentLaptopEventsAndPrefs();
         if (window.Android && window.Android.checkSentryStatus) {
           window.Android.checkSentryStatus();
         }

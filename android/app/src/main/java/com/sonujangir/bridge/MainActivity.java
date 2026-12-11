@@ -1,5 +1,12 @@
 package com.sonujangir.bridge;
 
+import android.security.keystore.KeyPermanentlyInvalidatedException;
+import com.google.mlkit.vision.barcode.common.Barcode;
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanner;
+import com.google.mlkit.vision.codescanner.GmsBarcodeScannerOptions;
+import com.google.mlkit.vision.codescanner.GmsBarcodeScanning;
+import java.security.Signature;
+
 import android.annotation.SuppressLint;
 import android.content.ClipData;
 import android.content.ClipboardManager;
@@ -19,6 +26,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 import androidx.appcompat.app.AppCompatActivity;
+import androidx.biometric.BiometricManager;
 import androidx.biometric.BiometricPrompt;
 import androidx.core.content.ContextCompat;
 import org.json.JSONArray;
@@ -34,7 +42,8 @@ public class MainActivity extends AppCompatActivity
     private boolean pageLoaded = false;
     private ApprovalItem queuedIntentApproval = null;
     private boolean queuedSentryOpen = false;
-    private String currentHost = "gintama-remote-desktop.onrender.com";
+    private boolean queuedCamStreamOpen = false;
+    private String currentHost = "";
 
     private BridgeClient getActiveClient() {
         if (BridgeService.getInstance() != null) {
@@ -52,9 +61,10 @@ public class MainActivity extends AppCompatActivity
         requestNotificationPermission();
 
         SharedPreferences prefs = getSharedPreferences("bridge_prefs", MODE_PRIVATE);
-        currentHost = prefs.getString("relay_host", "gintama-remote-desktop.onrender.com");
+        currentHost = prefs.getString("relay_host", "");
 
-        // Register pending callback BEFORE starting BridgeService so no events are missed and no duplicate WS opens
+        // Register pending callback BEFORE starting BridgeService so no events are
+        // missed and no duplicate WS opens
         BridgeService.setPendingCallback(this);
 
         setupWebView();
@@ -100,12 +110,17 @@ public class MainActivity extends AppCompatActivity
         super.onPause();
         if (BridgeService.getInstance() != null) {
             BridgeService.getInstance().setActivityVisible(false);
+            BridgeService.getInstance().stopAllStreams();
+        }
+        if (webView != null && pageLoaded) {
+            webView.evaluateJavascript("if(window.onStreamsPausedByApp) window.onStreamsPausedByApp();", null);
         }
     }
 
     @Override
     protected void onDestroy() {
         if (BridgeService.getInstance() != null) {
+            BridgeService.getInstance().stopAllStreams();
             BridgeService.getInstance().clearActivityCallback(this);
         }
         if (webView != null) {
@@ -128,11 +143,23 @@ public class MainActivity extends AppCompatActivity
         WebSettings settings = webView.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setAllowFileAccess(true);
-        settings.setAllowContentAccess(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setAllowFileAccessFromFileURLs(false);
+        settings.setAllowUniversalAccessFromFileURLs(false);
         settings.setCacheMode(WebSettings.LOAD_NO_CACHE);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_ALWAYS_ALLOW);
 
         webView.setWebViewClient(new WebViewClient() {
+            @Override
+            public boolean shouldOverrideUrlLoading(WebView view, android.webkit.WebResourceRequest request) {
+                android.net.Uri u = request != null ? request.getUrl() : null;
+                if (u != null && "file".equals(u.getScheme()) && u.toString().startsWith("file:///android_asset/")) {
+                    return false;
+                }
+                return true; // Block unexpected navigation out of app shell
+            }
+
             @Override
             public void onPageFinished(WebView view, String url) {
                 super.onPageFinished(view, url);
@@ -142,9 +169,9 @@ public class MainActivity extends AppCompatActivity
                 boolean desktopConn = (client != null && client.isDesktopConnected());
                 Log.d("MainActivity", "onPageFinished: relay=" + relayConn + ", desktop=" + desktopConn);
                 webView.evaluateJavascript(
-                        "if(window.onConnectionState) window.onConnectionState(" + relayConn + ", " + desktopConn + ");",
-                        null
-                );
+                        "if(window.onConnectionState) window.onConnectionState(" + relayConn + ", " + desktopConn
+                                + ");",
+                        null);
                 flushQueuedUiEvents();
             }
         });
@@ -156,22 +183,26 @@ public class MainActivity extends AppCompatActivity
 
     private void requestNotificationPermission() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            if (checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
-                    != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+            if (checkSelfPermission(
+                    android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[] { android.Manifest.permission.POST_NOTIFICATIONS }, 101);
             }
         }
     }
 
     private void handleNotificationIntent(Intent intent) {
-        if (intent == null) return;
+        if (intent == null)
+            return;
 
         if (intent.hasExtra("open_rid")) {
             String rid = intent.getStringExtra("open_rid");
             String tool = intent.getStringExtra("tool");
             String command = intent.getStringExtra("command");
             String cwd = intent.getStringExtra("cwd");
-            ApprovalItem item = new ApprovalItem(rid, tool, command, cwd, "", "", 120000);
+            ApprovalItem svcItem = BridgeService.getInstance() != null
+                    ? BridgeService.getInstance().getApprovalByRid(rid)
+                    : null;
+            ApprovalItem item = svcItem != null ? svcItem : new ApprovalItem(rid, tool, command, cwd, "", "", 120000);
             queuedIntentApproval = item;
             if (pageLoaded) {
                 flushQueuedUiEvents();
@@ -184,10 +215,18 @@ public class MainActivity extends AppCompatActivity
                 flushQueuedUiEvents();
             }
         }
+
+        if (intent.getBooleanExtra("open_cam_stream", false)) {
+            queuedCamStreamOpen = true;
+            if (pageLoaded) {
+                flushQueuedUiEvents();
+            }
+        }
     }
 
     private void flushQueuedUiEvents() {
-        if (!pageLoaded || webView == null) return;
+        if (!pageLoaded || webView == null)
+            return;
 
         ApprovalItem itemToDeliver = queuedIntentApproval;
         queuedIntentApproval = null;
@@ -208,22 +247,46 @@ public class MainActivity extends AppCompatActivity
         } else if (queuedSentryOpen) {
             queuedSentryOpen = false;
         }
+
+        if (queuedCamStreamOpen) {
+            queuedCamStreamOpen = false;
+            runOnUiThread(() -> {
+                if (webView != null) {
+                    webView.evaluateJavascript("if(window.openStealthCamFromIntent) window.openStealthCamFromIntent();",
+                            null);
+                }
+            });
+        }
     }
 
     private void deliverApprovalToWebView(ApprovalItem item) {
         runOnUiThread(() -> {
             try {
-                if (webView == null) return;
+                if (webView == null)
+                    return;
+                int qCount = BridgeService.getInstance() != null
+                        ? BridgeService.getInstance().getPendingApprovalsSnapshot().size()
+                        : 1;
                 JSONObject json = new JSONObject();
                 json.put("rid", item.rid);
                 json.put("tool", item.tool);
                 json.put("command", item.command);
                 json.put("cwd", item.cwd);
+                json.put("workspace", item.workspace);
+                json.put("digest", item.localDigest);
+                json.put("remaining_ms", item.getCurrentRemainingMs());
+                json.put("exp", item.expMs);
+                json.put("queueCount", qCount);
+                try {
+                    json.put("args", new JSONObject(item.argsJson));
+                } catch (Exception ignored) {
+                    json.put("args", new JSONObject());
+                }
                 webView.evaluateJavascript(
                         "if(window.onApprovalRequest) window.onApprovalRequest(" + json.toString() + ");",
-                        null
-                );
-            } catch (Exception ignored) {}
+                        null);
+            } catch (Exception ignored) {
+            }
         });
     }
 
@@ -232,8 +295,7 @@ public class MainActivity extends AppCompatActivity
             if (webView != null && alertData != null) {
                 webView.evaluateJavascript(
                         "if(window.onSentryAlert) window.onSentryAlert(" + alertData.toString() + ");",
-                        null
-                );
+                        null);
             }
         });
     }
@@ -246,9 +308,9 @@ public class MainActivity extends AppCompatActivity
         runOnUiThread(() -> {
             if (webView != null && pageLoaded) {
                 webView.evaluateJavascript(
-                        "if(window.onConnectionState) window.onConnectionState(" + isRelayConnected + ", " + isDesktopConnected + ");",
-                        null
-                );
+                        "if(window.onConnectionState) window.onConnectionState(" + isRelayConnected + ", "
+                                + isDesktopConnected + ");",
+                        null);
             }
         });
     }
@@ -264,7 +326,14 @@ public class MainActivity extends AppCompatActivity
 
     @Override
     public void onApprovalExpired(String rid) {
-        runOnUiThread(() -> NotificationHelper.cancelNotification(this, rid));
+        runOnUiThread(() -> {
+            NotificationHelper.cancelNotification(this, rid);
+            if (webView != null && pageLoaded) {
+                webView.evaluateJavascript(
+                        "if(window.onApprovalExpired) window.onApprovalExpired(" + JSONObject.quote(rid) + ");",
+                        null);
+            }
+        });
     }
 
     @Override
@@ -280,14 +349,17 @@ public class MainActivity extends AppCompatActivity
                     array.put(obj);
                 }
                 if (webView != null) {
-                    webView.evaluateJavascript("if(window.onAppsList) window.onAppsList(" + array.toString() + ");", null);
+                    webView.evaluateJavascript("if(window.onAppsList) window.onAppsList(" + array.toString() + ");",
+                            null);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         });
     }
 
     @Override
-    public void onSystemStatsReceived(String statsText) {}
+    public void onSystemStatsReceived(String statsText) {
+    }
 
     @Override
     public void onSystemStatsData(JSONObject statsJson) {
@@ -295,8 +367,7 @@ public class MainActivity extends AppCompatActivity
             if (webView != null) {
                 webView.evaluateJavascript(
                         "if(window.onSystemStats) window.onSystemStats(" + statsJson.toString() + ");",
-                        null
-                );
+                        null);
             }
         });
     }
@@ -307,16 +378,17 @@ public class MainActivity extends AppCompatActivity
         runOnUiThread(() -> {
             if (webView != null) {
                 webView.evaluateJavascript(
-                        "if(window.onScreenshot) window.onScreenshot(" + JSONObject.quote("data:image/jpeg;base64," + base64) + ");",
-                        null
-                );
+                        "if(window.onScreenshot) window.onScreenshot("
+                                + JSONObject.quote("data:image/jpeg;base64," + base64) + ");",
+                        null);
             }
         });
     }
 
     @Override
     public void onClipboardReceived(String text) {
-        if (text == null || text.isEmpty()) return;
+        if (text == null || text.isEmpty())
+            return;
         runOnUiThread(() -> {
             try {
                 ClipboardManager clipboard = (ClipboardManager) getSystemService(Context.CLIPBOARD_SERVICE);
@@ -330,10 +402,10 @@ public class MainActivity extends AppCompatActivity
                 if (webView != null) {
                     webView.evaluateJavascript(
                             "if(window.onClipboardSync) window.onClipboardSync(" + JSONObject.quote(text) + ");",
-                            null
-                    );
+                            null);
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
         });
     }
 
@@ -348,8 +420,7 @@ public class MainActivity extends AppCompatActivity
             if (webView != null) {
                 webView.evaluateJavascript(
                         "if(window.onActionError) window.onActionError(" + JSONObject.quote(errorMessage) + ");",
-                        null
-                );
+                        null);
             }
         });
     }
@@ -359,9 +430,9 @@ public class MainActivity extends AppCompatActivity
         runOnUiThread(() -> {
             if (webView != null) {
                 webView.evaluateJavascript(
-                        "if(window.onFileTransferComplete) window.onFileTransferComplete(" + JSONObject.quote(filename) + ", " + success + ", " + JSONObject.quote(message) + ");",
-                        null
-                );
+                        "if(window.onFileTransferComplete) window.onFileTransferComplete(" + JSONObject.quote(filename)
+                                + ", " + success + ", " + JSONObject.quote(message) + ");",
+                        null);
             }
         });
     }
@@ -370,7 +441,8 @@ public class MainActivity extends AppCompatActivity
     public void onPcFilesListReceived(JSONArray files) {
         runOnUiThread(() -> {
             if (webView != null) {
-                webView.evaluateJavascript("if(window.onPcFilesList) window.onPcFilesList(" + files.toString() + ");", null);
+                webView.evaluateJavascript("if(window.onPcFilesList) window.onPcFilesList(" + files.toString() + ");",
+                        null);
             }
         });
     }
@@ -379,7 +451,9 @@ public class MainActivity extends AppCompatActivity
     public void onFileDownloadedFromPc(String filename, byte[] fileBytes) {
         runOnUiThread(() -> {
             if (webView != null) {
-                webView.evaluateJavascript("if(window.onFileDownloaded) window.onFileDownloaded(" + JSONObject.quote(filename) + ");", null);
+                webView.evaluateJavascript(
+                        "if(window.onFileDownloaded) window.onFileDownloaded(" + JSONObject.quote(filename) + ");",
+                        null);
             }
         });
     }
@@ -397,9 +471,9 @@ public class MainActivity extends AppCompatActivity
         runOnUiThread(() -> {
             if (webView != null) {
                 webView.evaluateJavascript(
-                        "if(window.onCamPeek) window.onCamPeek(" + JSONObject.quote("data:image/jpeg;base64," + base64) + ");",
-                        null
-                );
+                        "if(window.onCamPeek) window.onCamPeek(" + JSONObject.quote("data:image/jpeg;base64," + base64)
+                                + ");",
+                        null);
             }
         });
     }
@@ -410,9 +484,119 @@ public class MainActivity extends AppCompatActivity
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
             if (webView != null) {
                 webView.evaluateJavascript(
-                        "if(window.onSentryState) window.onSentryState(" + armed + ", " + JSONObject.quote(message) + ");",
-                        null
-                );
+                        "if(window.onSentryState) window.onSentryState(" + armed + ", " + JSONObject.quote(message)
+                                + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onStreamFrame(int streamType, byte[] jpegBytes) {
+        // Frames are served directly from LocalMjpegServer in BridgeService
+    }
+
+    @Override
+    public void onStreamStats(String stream, int fps) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded) {
+                webView.evaluateJavascript(
+                        "if(window.onStreamStats) window.onStreamStats(" + JSONObject.quote(stream) + ", " + fps + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onLaptopEvent(JSONObject eventData) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded && eventData != null) {
+                webView.evaluateJavascript(
+                        "if(window.onLaptopEvent) window.onLaptopEvent(" + eventData.toString() + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onWindowsToast(JSONObject toastData) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded && toastData != null) {
+                webView.evaluateJavascript(
+                        "if(window.onWindowsToast) window.onWindowsToast(" + toastData.toString() + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onApprovalAck(String rid, String state) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded) {
+                webView.evaluateJavascript(
+                        "if(window.onApprovalAck) window.onApprovalAck(" + JSONObject.quote(rid) + ", "
+                                + JSONObject.quote(state) + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onPairingSasReady(String ticket, String desktopId, String desktopName, String desktopPubPem,
+            String sasCode) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("ticket", ticket);
+                    obj.put("desktopId", desktopId);
+                    obj.put("desktopName", desktopName);
+                    obj.put("desktopFp", Phase1Crypto.keyFingerprintHex(desktopPubPem));
+                    obj.put("sas", sasCode);
+                    webView.evaluateJavascript(
+                            "if(window.onPairingSasReady) window.onPairingSasReady(" + obj.toString() + ");", null);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onPairingBound(String desktopId, String desktopName, String desktopPubPem) {
+        runOnUiThread(() -> {
+            Toast.makeText(this, "Cryptographically paired with " + desktopName, Toast.LENGTH_SHORT).show();
+            if (webView != null && pageLoaded) {
+                try {
+                    JSONObject obj = new JSONObject();
+                    obj.put("desktopId", desktopId);
+                    obj.put("desktopName", desktopName);
+                    obj.put("desktopFp", Phase1Crypto.keyFingerprintHex(desktopPubPem));
+                    webView.evaluateJavascript(
+                            "if(window.onPairingBound) window.onPairingBound(" + obj.toString() + ");", null);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+    }
+
+    @Override
+    public void onPairingError(String errorMessage) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded) {
+                webView.evaluateJavascript(
+                        "if(window.onPairingError) window.onPairingError(" + JSONObject.quote(errorMessage) + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onPairingRevoked(String peerId) {
+        runOnUiThread(() -> {
+            Toast.makeText(this, "Workstation pairing revoked", Toast.LENGTH_SHORT).show();
+            if (webView != null && pageLoaded) {
+                webView.evaluateJavascript(
+                        "if(window.onPairingRevoked) window.onPairingRevoked(" + JSONObject.quote(peerId) + ");", null);
             }
         });
     }
@@ -449,12 +633,13 @@ public class MainActivity extends AppCompatActivity
                 }
 
                 java.io.InputStream is = getContentResolver().openInputStream(uri);
-                if (is == null) return;
+                if (is == null)
+                    return;
                 java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
                 byte[] buf = new byte[8192];
                 int read;
                 long totalRead = 0;
-                final long maxBytes = 25L * 1024L * 1024L;
+                final long maxBytes = 8L * 1024L * 1024L;
                 boolean tooLarge = false;
                 while ((read = is.read(buf)) != -1) {
                     totalRead += read;
@@ -469,8 +654,8 @@ public class MainActivity extends AppCompatActivity
                 if (tooLarge) {
                     final String oversizedName = filename;
                     runOnUiThread(() -> {
-                        Toast.makeText(this, "File exceeds 25MB direct relay limit.", Toast.LENGTH_LONG).show();
-                        onFileTransferComplete(oversizedName, false, "File exceeds 25MB limit");
+                        Toast.makeText(this, "File exceeds 8MB Phase 0 safety limit.", Toast.LENGTH_LONG).show();
+                        onFileTransferComplete(oversizedName, false, "File exceeds 8MB limit");
                     });
                     return;
                 }
@@ -480,12 +665,13 @@ public class MainActivity extends AppCompatActivity
                 String finalName = filename;
 
                 runOnUiThread(() -> {
-                    Toast.makeText(this, "🚀 Sending " + finalName + " (" + (fileBytes.length / 1024) + " KB) to PC...", Toast.LENGTH_SHORT).show();
+                    Toast.makeText(this, "🚀 Sending " + finalName + " (" + (fileBytes.length / 1024) + " KB) to PC...",
+                            Toast.LENGTH_SHORT).show();
                     if (webView != null) {
                         webView.evaluateJavascript(
-                                "if(window.onFileTransferProgress) window.onFileTransferProgress(" + JSONObject.quote(finalName) + ", 50, 'Uploading to PC...');",
-                                null
-                        );
+                                "if(window.onFileTransferProgress) window.onFileTransferProgress("
+                                        + JSONObject.quote(finalName) + ", 50, 'Uploading to PC...');",
+                                null);
                     }
                 });
 
@@ -512,43 +698,120 @@ public class MainActivity extends AppCompatActivity
         }
     }
 
-    private void showBiometricPrompt(String pin) {
+    private void authenticateAndSendAllow(String rid) {
+        BridgeService svc = BridgeService.getInstance();
+        final ApprovalItem item = (svc != null ? svc.getApprovalByRid(rid) : null);
+        if (item == null || item.isExpired()) {
+            Toast.makeText(MainActivity.this, "Request expired or no longer pending", Toast.LENGTH_SHORT).show();
+            if (webView != null)
+                webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();", null);
+            return;
+        }
+        if (!item.digestMatches || item.localDigest == null || item.localDigest.isEmpty()) {
+            Toast.makeText(MainActivity.this, "Security Alert: request digest mismatch", Toast.LENGTH_LONG).show();
+            if (webView != null)
+                webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();", null);
+            return;
+        }
+
+        final Signature decisionSig;
+        try {
+            decisionSig = Phase1Crypto.initDecisionSignature();
+        } catch (KeyPermanentlyInvalidatedException inv) {
+            try {
+                Phase1Crypto.resetDecisionKeyPair();
+            } catch (Exception ignored) {
+            }
+            Toast.makeText(MainActivity.this, "Device biometrics changed — re-pair phone with PC before approving",
+                    Toast.LENGTH_LONG).show();
+            if (webView != null)
+                webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();", null);
+            return;
+        } catch (Exception e) {
+            Toast.makeText(MainActivity.this, "Hardware key init failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            if (webView != null)
+                webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();", null);
+            return;
+        }
+
         Executor executor = ContextCompat.getMainExecutor(this);
         BiometricPrompt biometricPrompt = new BiometricPrompt(MainActivity.this, executor,
                 new BiometricPrompt.AuthenticationCallback() {
                     @Override
                     public void onAuthenticationError(int errorCode, CharSequence errString) {
                         super.onAuthenticationError(errorCode, errString);
-                        Toast.makeText(MainActivity.this, "Biometric: " + errString, Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "Approval cancelled: " + errString, Toast.LENGTH_SHORT)
+                                .show();
+                        if (webView != null) {
+                            webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();", null);
+                        }
                     }
 
                     @Override
                     public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult result) {
                         super.onAuthenticationSucceeded(result);
-                        Toast.makeText(MainActivity.this, "Biometric Verified! Unlocking PC...", Toast.LENGTH_SHORT).show();
                         BridgeClient client = getActiveClient();
-                        if (client != null) {
-                            client.unlockLaptop(pin);
+                        BiometricPrompt.CryptoObject co = result.getCryptoObject();
+                        Signature authedSig = co != null ? co.getSignature() : null;
+                        if (client == null || authedSig == null) {
+                            Toast.makeText(MainActivity.this, "Cryptographic signature object missing",
+                                    Toast.LENGTH_LONG).show();
+                            if (webView != null)
+                                webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();",
+                                        null);
+                            return;
                         }
-                        if (webView != null) {
-                            webView.evaluateJavascript("if(window.onUnlockSuccess) window.onUnlockSuccess();", null);
+                        try {
+                            String sigB64 = Phase1Crypto.signDecisionPayload(
+                                    authedSig,
+                                    item.rid,
+                                    item.localDigest,
+                                    "allow",
+                                    item.expMs,
+                                    client.getDeviceId());
+                            boolean sent = client.sendSignedDecision(item.rid, "allow", item.localDigest, item.expMs,
+                                    sigB64);
+                            NotificationHelper.cancelNotification(MainActivity.this, item.rid);
+                            if (sent) {
+                                Toast.makeText(MainActivity.this, "Signed • awaiting desktop ack", Toast.LENGTH_SHORT)
+                                        .show();
+                            } else {
+                                Toast.makeText(MainActivity.this, "Signed & queued in outbox — awaiting connection",
+                                        Toast.LENGTH_LONG).show();
+                            }
+                        } catch (Exception e) {
+                            Toast.makeText(MainActivity.this, "Hardware sign error: " + e.getMessage(),
+                                    Toast.LENGTH_LONG).show();
+                            if (webView != null)
+                                webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();",
+                                        null);
                         }
                     }
 
                     @Override
                     public void onAuthenticationFailed() {
                         super.onAuthenticationFailed();
-                        Toast.makeText(MainActivity.this, "Fingerprint not recognized", Toast.LENGTH_SHORT).show();
+                        Toast.makeText(MainActivity.this, "Biometric not recognized", Toast.LENGTH_SHORT).show();
                     }
                 });
 
-        BiometricPrompt.PromptInfo promptInfo = new BiometricPrompt.PromptInfo.Builder()
-                .setTitle("Unlock Workstation")
-                .setSubtitle("Confirm your fingerprint to unlock laptop")
-                .setNegativeButtonText("Cancel")
-                .build();
+        BiometricPrompt.PromptInfo.Builder promptBuilder = new BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Cryptographic Command Approval")
+                .setSubtitle("Sign with hardware key · " + item.tool)
+                .setNegativeButtonText("Cancel");
 
-        biometricPrompt.authenticate(promptInfo);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            promptBuilder.setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG);
+        }
+
+        try {
+            biometricPrompt.authenticate(promptBuilder.build(), new BiometricPrompt.CryptoObject(decisionSig));
+        } catch (Exception e) {
+            Toast.makeText(MainActivity.this, "Strong biometric CryptoObject auth unavailable: " + e.getMessage(),
+                    Toast.LENGTH_LONG).show();
+            if (webView != null)
+                webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();", null);
+        }
     }
 
     // ==========================================
@@ -559,15 +822,228 @@ public class MainActivity extends AppCompatActivity
         @JavascriptInterface
         public void sendDecision(String rid, String decision) {
             runOnUiThread(() -> {
+                if ("allow".equals(decision)) {
+                    // Never allow WebView to approve without native BiometricPrompt CryptoObject
+                    // signature
+                    authenticateAndSendAllow(rid);
+                    return;
+                }
+                BridgeClient client = getActiveClient();
+                boolean sent = (client != null && client.sendDecision(rid, "deny"));
+                NotificationHelper.cancelNotification(MainActivity.this, rid);
+                if (sent) {
+                    Toast.makeText(MainActivity.this, "Deny sent — awaiting ack", Toast.LENGTH_SHORT).show();
+                } else {
+                    Toast.makeText(MainActivity.this, "Deny queued in outbox", Toast.LENGTH_LONG).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void scanQrCode() {
+            runOnUiThread(() -> {
+                try {
+                    GmsBarcodeScannerOptions options = new GmsBarcodeScannerOptions.Builder()
+                            .setBarcodeFormats(Barcode.FORMAT_QR_CODE)
+                            .enableAutoZoom()
+                            .build();
+                    GmsBarcodeScanner scanner = GmsBarcodeScanning.getClient(MainActivity.this, options);
+                    scanner.startScan()
+                            .addOnSuccessListener(barcode -> {
+                                String raw = barcode.getRawValue();
+                                BridgeClient client = getActiveClient();
+                                if (client != null && raw != null) {
+                                    client.startPairingFromUri(raw);
+                                }
+                            })
+                            .addOnFailureListener(e -> {
+                                onPairingError("QR scanner unavailable (" + e.getMessage()
+                                        + "). Paste bridge://pair URI manually.");
+                            });
+                } catch (Exception e) {
+                    onPairingError("QR scanner launch error: " + e.getMessage());
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public void startPairingFromUri(String uri) {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.startPairingFromUri(uri);
+            });
+        }
+
+        @JavascriptInterface
+        public void confirmPairingSas() {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.confirmPairing();
+            });
+        }
+
+        @JavascriptInterface
+        public void abortPairingSas() {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.abortPairing();
+            });
+        }
+
+        @JavascriptInterface
+        public void revokePairing() {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.revokeCurrentPairing();
+            });
+        }
+
+        @JavascriptInterface
+        public String getPairingInfo() {
+            try {
+                BridgeClient client = getActiveClient();
+                JSONObject info = new JSONObject();
+                info.put("paired", client != null && client.isPaired());
+                info.put("e2ee", client != null && client.isE2eeActive());
+                info.put("powerMode", client != null ? client.getPowerMode() : "balanced");
+                info.put("batteryExempt", isBatteryOptimizationIgnored());
+                info.put("deviceId", client != null ? client.getDeviceId() : "");
+                info.put("desktopId", client != null ? client.getPeerDesktopId() : "");
+                info.put("desktopName", client != null ? client.getPairedDesktopName() : "");
+                info.put("relayHost", client != null ? client.getRelayHost() : "");
+                try {
+                    info.put("authFp", Phase1Crypto.keyFingerprintHex(Phase1Crypto.getAuthPublicKeyPem()));
+                } catch (Exception ignored) {
+                }
+                try {
+                    String dPub = client != null ? client.getPairedDesktopPubPem() : "";
+                    info.put("desktopFp", (dPub != null && !dPub.isEmpty() && !"pinned".equals(dPub))
+                            ? Phase1Crypto.keyFingerprintHex(dPub)
+                            : "");
+                } catch (Exception ignored) {
+                }
+                return info.toString();
+            } catch (Exception e) {
+                return "{}";
+            }
+        }
+
+        @JavascriptInterface
+        public String getPendingApprovalsJson() {
+            try {
+                BridgeService svc = BridgeService.getInstance();
+                JSONArray arr = new JSONArray();
+                if (svc != null) {
+                    for (ApprovalItem it : svc.getPendingApprovalsSnapshot()) {
+                        JSONObject o = new JSONObject();
+                        o.put("rid", it.rid);
+                        o.put("tool", it.tool);
+                        o.put("command", it.command);
+                        o.put("cwd", it.cwd);
+                        o.put("workspace", it.workspace);
+                        o.put("digest", it.localDigest);
+                        o.put("remaining_ms", it.getCurrentRemainingMs());
+                        o.put("exp", it.expMs);
+                        try {
+                            o.put("args", new JSONObject(it.argsJson));
+                        } catch (Exception ignored) {
+                        }
+                        arr.put(o);
+                    }
+                }
+                return arr.toString();
+            } catch (Exception e) {
+                return "[]";
+            }
+        }
+
+        @JavascriptInterface
+        public void selectApproval(String rid) {
+            runOnUiThread(() -> {
+                BridgeService svc = BridgeService.getInstance();
+                ApprovalItem it = svc != null ? svc.getApprovalByRid(rid) : null;
+                if (it != null)
+                    deliverApprovalToWebView(it);
+            });
+        }
+
+        @JavascriptInterface
+        public void setPowerMode(String mode) {
+            runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
                 if (client != null) {
-                    client.sendDecision(rid, decision);
+                    client.setPowerMode(mode);
                 }
-                if (BridgeService.getInstance() != null) {
-                    BridgeService.getInstance().clearPendingApproval(rid);
+                BridgeWatchdogWorker.schedulePeriodic(MainActivity.this);
+                Toast.makeText(MainActivity.this, "Power mode: " + mode, Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        @JavascriptInterface
+        public String getPowerMode() {
+            BridgeClient client = getActiveClient();
+            return client != null ? client.getPowerMode() : "balanced";
+        }
+
+        @JavascriptInterface
+        public boolean isBatteryOptimizationIgnored() {
+            try {
+                android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+                return pm != null && pm.isIgnoringBatteryOptimizations(getPackageName());
+            } catch (Exception e) {
+                return false;
+            }
+        }
+
+        @JavascriptInterface
+        public void requestBatteryExemption() {
+            runOnUiThread(() -> {
+                try {
+                    Intent i = new Intent(android.provider.Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    i.setData(android.net.Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                } catch (Exception e) {
+                    try {
+                        startActivity(
+                                new Intent(android.provider.Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS));
+                    } catch (Exception ignored) {
+                    }
                 }
-                NotificationHelper.cancelNotification(MainActivity.this, rid);
-                Toast.makeText(MainActivity.this, "Decision: " + decision.toUpperCase(), Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        @JavascriptInterface
+        public void openOemAutostartSettings() {
+            runOnUiThread(() -> {
+                Intent[] oemIntents = new Intent[] {
+                        new Intent().setComponent(new android.content.ComponentName("com.miui.securitycenter",
+                                "com.miui.permcenter.autostart.AutoStartManagementActivity")),
+                        new Intent().setComponent(new android.content.ComponentName("com.coloros.safecenter",
+                                "com.coloros.safecenter.permission.startup.StartupAppListActivity")),
+                        new Intent().setComponent(new android.content.ComponentName("com.oplus.safecenter",
+                                "com.oplus.safecenter.startupapp.StartupAppListActivity")),
+                        new Intent().setComponent(new android.content.ComponentName("com.iqoo.secure",
+                                "com.iqoo.secure.ui.phoneoptimize.AddWhiteListActivity"))
+                };
+                for (Intent candidate : oemIntents) {
+                    try {
+                        if (getPackageManager().resolveActivity(candidate, 0) != null) {
+                            startActivity(candidate);
+                            return;
+                        }
+                    } catch (Exception ignored) {
+                    }
+                }
+                try {
+                    Intent details = new Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                    details.setData(android.net.Uri.parse("package:" + getPackageName()));
+                    startActivity(details);
+                } catch (Exception ignored) {
+                }
             });
         }
 
@@ -586,7 +1062,8 @@ public class MainActivity extends AppCompatActivity
         public void sleepDisplay() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.sleepDisplay();
+                if (client != null)
+                    client.sleepDisplay();
                 Toast.makeText(MainActivity.this, "Display sleep signal sent", Toast.LENGTH_SHORT).show();
             });
         }
@@ -595,7 +1072,8 @@ public class MainActivity extends AppCompatActivity
         public void wakeDisplay() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.wakeDisplay();
+                if (client != null)
+                    client.wakeDisplay();
                 Toast.makeText(MainActivity.this, "Display wake signal sent", Toast.LENGTH_SHORT).show();
             });
         }
@@ -604,7 +1082,8 @@ public class MainActivity extends AppCompatActivity
         public void toggleMute() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.toggleMute();
+                if (client != null)
+                    client.toggleMute();
                 Toast.makeText(MainActivity.this, "Mute toggle sent to PC", Toast.LENGTH_SHORT).show();
             });
         }
@@ -613,7 +1092,8 @@ public class MainActivity extends AppCompatActivity
         public void adjustVolume(boolean isUp) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.adjustVolume(isUp);
+                if (client != null)
+                    client.adjustVolume(isUp);
             });
         }
 
@@ -621,7 +1101,8 @@ public class MainActivity extends AppCompatActivity
         public void setVolume(int percent) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.setVolume(percent);
+                if (client != null)
+                    client.setVolume(percent);
             });
         }
 
@@ -629,7 +1110,8 @@ public class MainActivity extends AppCompatActivity
         public void fetchVolumeState() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.fetchVolumeState();
+                if (client != null)
+                    client.fetchVolumeState();
             });
         }
 
@@ -637,7 +1119,8 @@ public class MainActivity extends AppCompatActivity
         public void captureScreenshot() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.captureScreenshot();
+                if (client != null)
+                    client.captureScreenshot();
             });
         }
 
@@ -645,7 +1128,8 @@ public class MainActivity extends AppCompatActivity
         public void fetchRunningApps() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.fetchRunningApps();
+                if (client != null)
+                    client.fetchRunningApps();
             });
         }
 
@@ -653,7 +1137,8 @@ public class MainActivity extends AppCompatActivity
         public void closeApp(int pid, boolean force) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.closeApp(pid, force);
+                if (client != null)
+                    client.closeApp(pid, force);
                 Toast.makeText(MainActivity.this, "Terminating PID " + pid, Toast.LENGTH_SHORT).show();
             });
         }
@@ -662,7 +1147,8 @@ public class MainActivity extends AppCompatActivity
         public void fetchSystemStats() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.fetchSystemStats();
+                if (client != null)
+                    client.fetchSystemStats();
             });
         }
 
@@ -676,7 +1162,8 @@ public class MainActivity extends AppCompatActivity
                         clipboard.setPrimaryClip(clip);
                         Toast.makeText(MainActivity.this, "Copied to clipboard!", Toast.LENGTH_SHORT).show();
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                }
             });
         }
 
@@ -692,52 +1179,17 @@ public class MainActivity extends AppCompatActivity
                         v.vibrate(Math.min(durationMs, 400));
                     }
                 }
-            } catch (Exception ignored) {}
-        }
-
-        @JavascriptInterface
-        public void unlockWithBiometrics(String pin) {
-            runOnUiThread(() -> showBiometricPrompt(pin));
-        }
-
-        @JavascriptInterface
-        public void unlockLaptopDirect(String pin) {
-            runOnUiThread(() -> {
-                BridgeClient client = getActiveClient();
-                if (client != null) client.unlockLaptop(pin);
-                Toast.makeText(MainActivity.this, "Unlock signal sent to PC", Toast.LENGTH_SHORT).show();
-            });
-        }
-
-        @JavascriptInterface
-        public void saveSavedPin(String pin) {
-            getSharedPreferences("bridge_prefs", MODE_PRIVATE)
-                    .edit()
-                    .putString("saved_pin", pin)
-                    .apply();
-        }
-
-        @JavascriptInterface
-        public String getSavedPin() {
-            return getSharedPreferences("bridge_prefs", MODE_PRIVATE)
-                    .getString("saved_pin", "");
+            } catch (Exception ignored) {
+            }
         }
 
         @JavascriptInterface
         public void sendClipboardToLaptop(String text) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.setLaptopClipboard(text);
+                if (client != null)
+                    client.setLaptopClipboard(text);
                 Toast.makeText(MainActivity.this, "Sent to PC Clipboard", Toast.LENGTH_SHORT).show();
-            });
-        }
-
-        @JavascriptInterface
-        public void pasteToLaptop(String text) {
-            runOnUiThread(() -> {
-                BridgeClient client = getActiveClient();
-                if (client != null) client.pasteToLaptop(text);
-                Toast.makeText(MainActivity.this, "Pasted on PC Active Window", Toast.LENGTH_SHORT).show();
             });
         }
 
@@ -745,7 +1197,8 @@ public class MainActivity extends AppCompatActivity
         public void fetchLaptopClipboard() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.fetchLaptopClipboard();
+                if (client != null)
+                    client.fetchLaptopClipboard();
             });
         }
 
@@ -753,7 +1206,8 @@ public class MainActivity extends AppCompatActivity
         public void peekScreen() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.peekScreen();
+                if (client != null)
+                    client.peekScreen();
             });
         }
 
@@ -762,9 +1216,11 @@ public class MainActivity extends AppCompatActivity
             runOnUiThread(() -> {
                 try {
                     String clean = base64Data != null ? base64Data : "";
-                    if (clean.contains(",")) clean = clean.substring(clean.indexOf(",") + 1);
+                    if (clean.contains(","))
+                        clean = clean.substring(clean.indexOf(",") + 1);
                     byte[] bytes = Base64.decode(clean, Base64.DEFAULT);
-                    android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.length);
+                    android.graphics.Bitmap bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0,
+                            bytes.length);
                     if (bmp != null) {
                         String title = "BridgeScreenshot_" + System.currentTimeMillis();
                         android.provider.MediaStore.Images.Media.insertImage(getContentResolver(), bmp, title,
@@ -785,7 +1241,8 @@ public class MainActivity extends AppCompatActivity
                     CharSequence text = clipboard.getPrimaryClip().getItemAt(0).getText();
                     return text != null ? text.toString() : "";
                 }
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
             return "";
         }
 
@@ -807,7 +1264,8 @@ public class MainActivity extends AppCompatActivity
         public void requestPcFiles() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.fetchPcFiles();
+                if (client != null)
+                    client.fetchPcFiles();
             });
         }
 
@@ -815,7 +1273,8 @@ public class MainActivity extends AppCompatActivity
         public void downloadPcFile(String filename) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.downloadPcFile(filename);
+                if (client != null)
+                    client.downloadPcFile(filename);
                 Toast.makeText(MainActivity.this, "Downloading " + filename + " from PC...", Toast.LENGTH_SHORT).show();
             });
         }
@@ -836,22 +1295,45 @@ public class MainActivity extends AppCompatActivity
         public void reconnect() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.connect();
+                if (client != null)
+                    client.connect();
                 Toast.makeText(MainActivity.this, "Reconnecting to Relay...", Toast.LENGTH_SHORT).show();
             });
         }
 
         @JavascriptInterface
         public String getRelayHost() {
-            return getSharedPreferences("bridge_prefs", MODE_PRIVATE)
-                    .getString("relay_host", "gintama-remote-desktop.onrender.com");
+            return getSharedPreferences("bridge_prefs", MODE_PRIVATE).getString("relay_host", "");
+        }
+
+        @JavascriptInterface
+        public String getRelayAuthToken() {
+            return getSharedPreferences("bridge_prefs", MODE_PRIVATE).getString("relay_auth_token", "");
+        }
+
+        @JavascriptInterface
+        public String getDeviceId() {
+            BridgeClient client = getActiveClient();
+            if (client != null)
+                return client.getDeviceId();
+            return getSharedPreferences("bridge_prefs", MODE_PRIVATE).getString("device_id", "");
+        }
+
+        @JavascriptInterface
+        public String getPeerDesktopId() {
+            BridgeClient client = getActiveClient();
+            if (client != null)
+                return client.getPeerDesktopId();
+            SharedPreferences p = getSharedPreferences("bridge_prefs", MODE_PRIVATE);
+            return p.getString("paired_desktop_id", p.getString("peer_desktop_id", ""));
         }
 
         @JavascriptInterface
         public void requestCamPeek() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.requestCamPeek();
+                if (client != null)
+                    client.requestCamPeek();
             });
         }
 
@@ -859,7 +1341,8 @@ public class MainActivity extends AppCompatActivity
         public void startSentry(int threshold) {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.startSentry(threshold);
+                if (client != null)
+                    client.startSentry(threshold);
                 Toast.makeText(MainActivity.this, "🛡️ Arming Sentry Guard...", Toast.LENGTH_SHORT).show();
             });
         }
@@ -868,7 +1351,8 @@ public class MainActivity extends AppCompatActivity
         public void stopSentry() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.stopSentry();
+                if (client != null)
+                    client.stopSentry();
                 Toast.makeText(MainActivity.this, "🛡️ Disarming Sentry Guard...", Toast.LENGTH_SHORT).show();
             });
         }
@@ -877,28 +1361,102 @@ public class MainActivity extends AppCompatActivity
         public void checkSentryStatus() {
             runOnUiThread(() -> {
                 BridgeClient client = getActiveClient();
-                if (client != null) client.checkSentryStatus();
+                if (client != null)
+                    client.checkSentryStatus();
+            });
+        }
+
+        @JavascriptInterface
+        public String startLiveStream(String stream) {
+            BridgeService svc = BridgeService.getInstance();
+            if (svc == null)
+                return "";
+            return svc.startLiveStream(stream);
+        }
+
+        @JavascriptInterface
+        public void stopLiveStream(String stream) {
+            BridgeService svc = BridgeService.getInstance();
+            if (svc != null)
+                svc.stopLiveStream(stream);
+        }
+
+        @JavascriptInterface
+        public String getStreamUrl(String stream) {
+            BridgeService svc = BridgeService.getInstance();
+            if (svc == null)
+                return "";
+            return svc.getStreamUrl(stream);
+        }
+
+        @JavascriptInterface
+        public String getLatestStreamSnapshot(String stream) {
+            BridgeService svc = BridgeService.getInstance();
+            if (svc == null)
+                return "";
+            return svc.getLatestStreamSnapshotBase64(stream);
+        }
+
+        @JavascriptInterface
+        public boolean isToastMirrorEnabled() {
+            BridgeService svc = BridgeService.getInstance();
+            if (svc != null)
+                return svc.isToastMirrorEnabled();
+            return getSharedPreferences("bridge_prefs", MODE_PRIVATE).getBoolean("mirror_pc_toasts", true);
+        }
+
+        @JavascriptInterface
+        public void setToastMirrorEnabled(boolean enabled) {
+            BridgeService svc = BridgeService.getInstance();
+            if (svc != null) {
+                svc.setToastMirrorEnabled(enabled);
+            } else {
+                getSharedPreferences("bridge_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("mirror_pc_toasts", enabled)
+                        .apply();
+            }
+        }
+
+        @JavascriptInterface
+        public String getRecentLaptopEvents() {
+            BridgeService svc = BridgeService.getInstance();
+            return svc != null ? svc.getRecentLaptopEventsJson() : "[]";
+        }
+
+        @JavascriptInterface
+        public void saveSettings(String host, String authToken, String deviceId, String peerDesktopId) {
+            runOnUiThread(() -> {
+                String cleanHost = (host != null ? host.trim() : "");
+                String cleanToken = (authToken != null ? authToken.trim() : "");
+                String cleanDevId = (deviceId != null ? deviceId.trim() : "");
+                String cleanPeerId = (peerDesktopId != null && !peerDesktopId.trim().isEmpty())
+                        ? peerDesktopId.trim()
+                        : getSharedPreferences("bridge_prefs", MODE_PRIVATE).getString("paired_desktop_id", "");
+
+                SharedPreferences.Editor ed = getSharedPreferences("bridge_prefs", MODE_PRIVATE).edit();
+                ed.putString("relay_host", cleanHost);
+                ed.putString("relay_auth_token", cleanToken);
+                if (!cleanDevId.isEmpty())
+                    ed.putString("device_id", cleanDevId);
+                if (!cleanPeerId.isEmpty())
+                    ed.putString("peer_desktop_id", cleanPeerId);
+                ed.apply();
+
+                BridgeClient client = getActiveClient();
+                if (client != null) {
+                    client.setRelayHost(cleanHost);
+                    client.setAuthToken(cleanToken);
+                    client.setDeviceIds(cleanDevId, cleanPeerId);
+                    client.connect();
+                }
+                Toast.makeText(MainActivity.this, "Saved settings & connecting...", Toast.LENGTH_SHORT).show();
             });
         }
 
         @JavascriptInterface
         public void saveSettings(String host) {
-            runOnUiThread(() -> {
-                String cleanHost = (host != null && !host.trim().isEmpty())
-                        ? host.trim()
-                        : "gintama-remote-desktop.onrender.com";
-                getSharedPreferences("bridge_prefs", MODE_PRIVATE)
-                        .edit()
-                        .putString("relay_host", cleanHost)
-                        .apply();
-
-                BridgeClient client = getActiveClient();
-                if (client != null) {
-                    client.setRelayHost(cleanHost);
-                    client.connect();
-                }
-                Toast.makeText(MainActivity.this, "Connecting to: " + cleanHost, Toast.LENGTH_SHORT).show();
-            });
+            saveSettings(host, getRelayAuthToken(), getDeviceId(), getPeerDesktopId());
         }
     }
 }

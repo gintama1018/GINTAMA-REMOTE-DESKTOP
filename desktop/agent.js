@@ -1,341 +1,571 @@
 /**
- * Bridge Desktop Agent
- * 
- * Responsibilities:
- * - Connects out to Cloud Relay via WebSocket
- * - Hosts local IPC server (127.0.0.1:49152) for Antigravity Hook client
- * - Manages approval request lifecycle & monotonic deadlines
- * - Executes Remote Action Registry: lock, list_apps, close_app, system_stats
+ * Bridge Desktop Agent (Phase 1 - Trust Core)
+ *
+ * Security & Reliability Invariants:
+ * - Ed25519 challenge-response auth on Relay + paired-device public key pinning
+ * - Strictly verifies hardware-backed ECDSA P-256 signatures & digests on every Allow decision
+ * - Persistent per-peer monotonic seq replay rejection + single-use 128-bit rid
+ * - Schema-validated action registry + desktop capability policy gates
+ * - Authenticated Local IPC (token + Host + no Origin) + pairing & panic endpoints for Tray/CLI
+ * - Structured redacted rotating file logger (%LOCALAPPDATA%\Bridge\logs\bridge.log)
  */
 
 const http = require('http');
+const os = require('os');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
-const { WebSocket } = require('../relay/node_modules/ws');
+const { WebSocket } = require('ws');
+const QRCode = require('qrcode');
 const systemController = require('./system_controller');
+const { ensureIpcToken, loadRuntimeConfig, getUserConfigPath } = require('./ipc_auth');
+const cryptoCore = require('./crypto_core');
+const logger = require('./logger');
 
-// Configuration loader
-let fileConfig = {};
-try {
-  const cfgPath = path.join(__dirname, '..', 'bridge.config.json');
-  if (fs.existsSync(cfgPath)) {
-    fileConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  }
-} catch (e) {}
+const LOCAL_IPC_PORT = Number(process.env.BRIDGE_IPC_PORT || 48484);
+const MAX_IPC_BODY_BYTES = 1024 * 1024;
+const APPROVAL_TIMEOUT_MS = 120000;
+const DELIVERY_GRACE_MS = Number(process.env.BRIDGE_DELIVERY_GRACE_MS || 8000);
+const ACTION_MAX_AGE_MS = 30000;
+const ALLOW_PUSH_WAKE = process.env.BRIDGE_ALLOW_PUSH_WAIT === '1';
+
+const IPC_TOKEN = ensureIpcToken();
+const runtimeCfg = loadRuntimeConfig();
+let desktopKeys = null;
+let pairingsMap = cryptoCore.loadPairings();
+let seqState = cryptoCore.loadSeqState();
 
 function normalizeRelayUrl(input) {
   let url = (input || '').trim();
   if (!url) url = 'ws://127.0.0.1:8765/v1/connect';
-
   url = url.replace(/\/+$/, '');
   if (url.endsWith('/v1/connect')) {
     url = url.substring(0, url.length - '/v1/connect'.length);
   }
-
-  if (url.startsWith('https://')) {
-    url = 'wss://' + url.substring(8);
-  } else if (url.startsWith('http://')) {
-    url = 'ws://' + url.substring(7);
-  } else if (!url.startsWith('ws://') && !url.startsWith('wss://')) {
-    if (url.includes('.onrender.com') || (!url.includes(':') && !url.includes('localhost') && !url.includes('127.0.0.1'))) {
-      url = 'wss://' + url;
-    } else {
-      url = 'ws://' + url;
-    }
+  if (url.startsWith('https://')) url = 'wss://' + url.substring(8);
+  else if (url.startsWith('http://')) url = 'ws://' + url.substring(7);
+  else if (!url.startsWith('ws://') && !url.startsWith('wss://')) {
+    url = (url.includes('127.0.0.1') || url.includes('localhost')) ? ('ws://' + url) : ('wss://' + url);
   }
-
   return `${url}/v1/connect`;
 }
 
-// Configuration
 const CONFIG = {
-  deviceId: process.env.BRIDGE_DEVICE_ID || fileConfig.deviceId || 'dev_laptop_01',
-  peerPhoneId: process.env.BRIDGE_PHONE_ID || fileConfig.peerPhoneId || 'dev_phone_01',
-  relayUrl: normalizeRelayUrl(process.env.BRIDGE_RELAY_URL || fileConfig.relayUrl || 'ws://127.0.0.1:8765/v1/connect'),
-  localIpcPort: 48484,
-  approvalTimeoutMs: 120000 // 2 minutes
+  deviceId: runtimeCfg.deviceId || '',
+  peerPhoneId: runtimeCfg.peerPhoneId || '',
+  relayUrl: normalizeRelayUrl(runtimeCfg.relayUrl || 'ws://127.0.0.1:8765/v1/connect'),
+  authToken: runtimeCfg.authToken || '',
+  failMode: runtimeCfg.failMode || 'ask',
+  capabilities: runtimeCfg.capabilities,
+  approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
+  deliveryGraceMs: DELIVERY_GRACE_MS
 };
 
-// State
 let relayWs = null;
 let isRelayConnected = false;
 let isPhoneConnected = false;
-const pendingRequests = new Map(); // rid -> { resolve, deadline, toolCall }
-let seqCounter = 0;
+let remoteActionsPaused = false;
+const pendingRequests = new Map(); // rid -> { resolve, digest, deadlineNs, timeoutTimer, deliveryTimer, delivered, targetPhone }
+const decryptFailureTracker = new Map(); // peerId -> [timestampsMs]
+const seenMsgIds = [];
+const seenMsgIdSet = new Set();
+let seqCounter = Number(seqState.outbound || 0);
 let lastSeenClipboard = '';
 let isUpdatingClipboardFromPhone = false;
 
-// ==========================================
-// 1. Local IPC Server for Antigravity Hook & File Sender
-// ==========================================
+// Active QR Pairing State
+let activePairing = null;
+// { ticket, psk, qrUri, qrDataUrl, status: 'awaiting_phone'|'awaiting_sas'|'bound'|'error', expiresAt, phoneId, phoneName, phoneAuthPubPem, phoneDecisionPubPem, sas, error, _ticketResolve }
+
+function nextOutboundSeq() {
+  seqCounter++;
+  seqState.outbound = seqCounter;
+  try { cryptoCore.saveSeqState(seqState); } catch {}
+  return seqCounter;
+}
+
+function getActivePhoneId() {
+  if (CONFIG.peerPhoneId && pairingsMap[CONFIG.peerPhoneId]) {
+    return CONFIG.peerPhoneId;
+  }
+  const ids = Object.keys(pairingsMap);
+  return ids.length > 0 ? ids[0] : (CONFIG.peerPhoneId || '');
+}
+
+function getFailDeferDecision() {
+  if (CONFIG.failMode === 'deny') return 'deny';
+  if (CONFIG.failMode === 'allow') return 'allow';
+  return 'ask';
+}
+
+function trackSeenMsgId(msgId) {
+  if (!msgId || typeof msgId !== 'string') return false;
+  if (seenMsgIdSet.has(msgId)) return false;
+  seenMsgIdSet.add(msgId);
+  seenMsgIds.push(msgId);
+  if (seenMsgIds.length > 500) {
+    seenMsgIdSet.delete(seenMsgIds.shift());
+  }
+  return true;
+}
+
+function timingSafeEqualStr(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const bufA = Buffer.from(a, 'utf8');
+  const bufB = Buffer.from(b, 'utf8');
+  if (bufA.length !== bufB.length) return false;
+  return crypto.timingSafeEqual(bufA, bufB);
+}
+
+// Strict read-only argv allowlist
+function isSafeReadOnlyCommand(toolName, args) {
+  if (toolName !== 'run_command') return false;
+  const raw = typeof args?.CommandLine === 'string' ? args.CommandLine.trim() : '';
+  if (!raw || /[;&|`$<>()\r\n"'\\*?~]/.test(raw)) return false;
+
+  const tokens = raw.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return false;
+  const bin = tokens[0].toLowerCase();
+
+  if (bin === 'git' && tokens.length >= 2) {
+    const sub = tokens[1].toLowerCase();
+    const rest = tokens.slice(2);
+    if (sub === 'status') return rest.every(t => ['-s', '--short', '-b', '--branch', '--porcelain'].includes(t));
+    if (sub === 'diff') return rest.every(t => ['--stat', '--name-only', '--name-status', '--staged', '--cached'].includes(t));
+    if (sub === 'log') return rest.every(t => /^(-n\d+|--max-count=\d+|--oneline|--stat)$/.test(t));
+    return false;
+  }
+  if (bin === 'tasklist') return tokens.slice(1).every(t => /^(\/fo|table|csv|\/nh)$/i.test(t));
+  if (bin === 'where.exe') return tokens.length === 2 && /^[a-zA-Z0-9._-]+$/.test(tokens[1]);
+  return false;
+}
+
 function getMimeType(filePath) {
   const ext = path.extname(filePath).toLowerCase();
   const map = {
-    '.apk': 'application/vnd.android.package-archive',
-    '.png': 'image/png',
-    '.jpg': 'image/jpeg',
-    '.jpeg': 'image/jpeg',
-    '.gif': 'image/gif',
-    '.webp': 'image/webp',
-    '.mp4': 'video/mp4',
-    '.mkv': 'video/x-matroska',
-    '.mp3': 'audio/mpeg',
-    '.wav': 'audio/wav',
-    '.pdf': 'application/pdf',
-    '.txt': 'text/plain',
-    '.zip': 'application/zip',
-    '.tar': 'application/x-tar',
-    '.gz': 'application/gzip',
-    '.json': 'application/json',
-    '.doc': 'application/msword',
-    '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-    '.xls': 'application/vnd.ms-excel',
-    '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg',
+    '.gif': 'image/gif', '.webp': 'image/webp', '.mp4': 'video/mp4',
+    '.mkv': 'video/x-matroska', '.mp3': 'audio/mpeg', '.wav': 'audio/wav',
+    '.pdf': 'application/pdf', '.txt': 'text/plain', '.zip': 'application/zip',
+    '.tar': 'application/x-tar', '.gz': 'application/gzip', '.json': 'application/json'
   };
   return map[ext] || 'application/octet-stream';
 }
 
-const ipcServer = http.createServer((req, res) => {
-  // CORS support
-  res.setHeader('Access-Control-Allow-Origin', '*');
-  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+// ==========================================
+// 1. Authenticated Local IPC Server
+// ==========================================
+const ALLOWED_HOSTS = new Set([`127.0.0.1:${LOCAL_IPC_PORT}`, `localhost:${LOCAL_IPC_PORT}`]);
 
-  if (req.method === 'OPTIONS') {
-    res.writeHead(204);
-    return res.end();
+function readJsonBodyWithLimit(req, res, onParsed) {
+  let size = 0;
+  const chunks = [];
+  let aborted = false;
+
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    size += chunk.length;
+    if (size > MAX_IPC_BODY_BYTES) {
+      aborted = true;
+      res.writeHead(413, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: false, error: 'Payload exceeds 1 MB limit' }));
+      req.destroy();
+      return;
+    }
+    chunks.push(chunk);
+  });
+
+  req.on('end', () => {
+    if (aborted) return;
+    try {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      onParsed(null, raw ? JSON.parse(raw) : {});
+    } catch (err) {
+      onParsed(err);
+    }
+  });
+}
+
+function sendJson(res, statusCode, obj) {
+  res.writeHead(statusCode, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(obj));
+}
+
+async function startQrPairingSession() {
+  if (!isRelayConnected || !relayWs || relayWs.readyState !== 1) {
+    throw new Error('Relay is not connected yet');
+  }
+  const rid = 'tkt_' + crypto.randomBytes(8).toString('hex');
+  const ticketRes = await new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Ticket request timed out')), 6000);
+    activePairing = { status: 'creating_ticket', _ticketResolve: (res) => { clearTimeout(timer); resolve(res); } };
+    relayWs.send(JSON.stringify({ class: 'control', t: 'pair.create_ticket', rid }));
+  });
+
+  if (!ticketRes || !ticketRes.ticket) {
+    throw new Error(ticketRes?.error || 'Failed to obtain pairing ticket');
+  }
+
+  const psk = crypto.randomBytes(16).toString('hex');
+  const cleanHttpRelay = CONFIG.relayUrl
+    .replace(/^wss:\/\//, 'https://')
+    .replace(/^ws:\/\//, 'http://')
+    .replace(/\/v1\/connect$/, '');
+  const qrUri = `bridge://pair?v=1&r=${encodeURIComponent(cleanHttpRelay)}&t=${encodeURIComponent(ticketRes.ticket)}&d=${encodeURIComponent(CONFIG.deviceId)}&k=${encodeURIComponent(desktopKeys.fp)}&efp=${encodeURIComponent(desktopKeys.e2eFp || '')}&s=${encodeURIComponent(psk)}&e=${ticketRes.expiresAt}`;
+  const qrDataUrl = await QRCode.toDataURL(qrUri, { errorCorrectionLevel: 'M', margin: 2, width: 320 });
+  const qrTerminal = await QRCode.toString(qrUri, { type: 'terminal', small: true });
+
+  activePairing = {
+    ticket: ticketRes.ticket,
+    psk,
+    qrUri,
+    qrDataUrl,
+    qrTerminal,
+    status: 'awaiting_phone',
+    expiresAt: ticketRes.expiresAt,
+    phoneId: null,
+    phoneName: null,
+    phoneAuthPubPem: null,
+    phoneDecisionPubPem: null,
+    phoneE2ePubB64: null,
+    kD2pB64: null,
+    kP2dB64: null,
+    sas: null,
+    error: null
+  };
+
+  logger.info('Pair', `Generated QR pairing ticket (${ticketRes.ticket.slice(0, 8)}...), expires in 5m`);
+  return activePairing;
+}
+
+const ipcServer = http.createServer(async (req, res) => {
+  if (req.headers.origin) {
+    return sendJson(res, 403, { ok: false, error: 'Cross-origin requests rejected' });
+  }
+  const hostHdr = (req.headers.host || '').trim().toLowerCase();
+  if (!ALLOWED_HOSTS.has(hostHdr)) {
+    return sendJson(res, 403, { ok: false, error: 'Invalid Host header' });
+  }
+  const presentedTok = String(req.headers['x-bridge-ipc-token'] || '');
+  if (!timingSafeEqualStr(presentedTok, IPC_TOKEN)) {
+    return sendJson(res, 401, { ok: false, error: 'Unauthorized local IPC call' });
   }
 
   if (req.method === 'POST' && req.url === '/hook') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
-      try {
-        const payload = JSON.parse(body);
-        handleHookInvocation(payload, (decisionJson) => {
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify(decisionJson));
-        });
-      } catch (err) {
-        // Safe failover: defer (pass-through allow)
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ decision: 'allow', reason: 'Desktop agent IPC error' }));
+    readJsonBodyWithLimit(req, res, (err, payload) => {
+      if (err) {
+        return sendJson(res, 200, { decision: getFailDeferDecision(), reason: 'Desktop agent IPC parse error' });
       }
+      handleHookInvocation(payload, (decisionJson) => sendJson(res, 200, decisionJson));
     });
     return;
   }
 
-  // Instant Drag & Drop File Sender Endpoint (PC -> Phone)
   if (req.method === 'POST' && req.url === '/send-file') {
-    let body = '';
-    req.on('data', chunk => { body += chunk; });
-    req.on('end', () => {
+    readJsonBodyWithLimit(req, res, (err, data) => {
+      if (err) return sendJson(res, 400, { ok: false, error: 'Invalid JSON' });
+      if (!CONFIG.capabilities.files || remoteActionsPaused) {
+        return sendJson(res, 403, { ok: false, error: 'File transfer capability is disabled or paused' });
+      }
+      const targetPhone = getActivePhoneId();
+      if (!targetPhone || !pairingsMap[targetPhone]) {
+        return sendJson(res, 403, { ok: false, error: 'No cryptographically paired phone available' });
+      }
       try {
-        const data = JSON.parse(body);
-        const targetPath = data.filePath;
+        const targetPath = typeof data.filePath === 'string' ? data.filePath : '';
         if (!targetPath || !fs.existsSync(targetPath)) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, error: 'File does not exist: ' + targetPath }));
+          return sendJson(res, 400, { ok: false, error: 'File does not exist' });
         }
-
-        if (!isRelayConnected || !relayWs) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, error: 'Cloud Relay is not connected.' }));
-        }
-
-        if (!isPhoneConnected) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, error: 'POCO M6 Pro 5G is currently offline.' }));
-        }
+        if (!isRelayConnected || !relayWs) return sendJson(res, 503, { ok: false, error: 'Cloud Relay offline' });
+        if (!isPhoneConnected) return sendJson(res, 503, { ok: false, error: 'Paired phone is offline' });
 
         const stat = fs.statSync(targetPath);
-        if (stat.isDirectory()) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, error: 'Cannot send directories directly. Please send files or zip.' }));
-        }
-
-        if (stat.size > 25 * 1024 * 1024) {
-          res.writeHead(400, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, error: 'File exceeds 25MB limit for direct relay transfer.' }));
-        }
+        if (stat.isDirectory()) return sendJson(res, 400, { ok: false, error: 'Directories unsupported; zip first.' });
+        if (stat.size > 8 * 1024 * 1024) return sendJson(res, 400, { ok: false, error: 'Exceeds 8 MB safety limit.' });
 
         const fileName = path.basename(targetPath);
-        const mimeType = getMimeType(targetPath);
         const buffer = fs.readFileSync(targetPath);
-        const b64 = buffer.toString('base64');
-
-        seqCounter++;
-        const sent = safeRelaySend({
-          v: 1,
-          msg_id: 'file_' + crypto.randomUUID().substring(0, 8),
-          from: CONFIG.deviceId,
-          to: CONFIG.peerPhoneId,
-          seq: seqCounter,
-          class: 'interactive',
-          ttl_s: 120,
-          payload: {
-            t: 'file.transfer',
-            rid: 'file_' + Date.now(),
-            body: {
-              fileName: fileName,
-              fileSize: stat.size,
-              mimeType: mimeType,
-              fileBase64: b64
-            }
+        const sent = sendToPeer(targetPhone, {
+          t: 'file.transfer',
+          rid: 'file_' + crypto.randomBytes(8).toString('hex'),
+          body: {
+            fileName,
+            fileSize: stat.size,
+            mimeType: getMimeType(targetPath),
+            fileBase64: buffer.toString('base64')
           }
-        });
-
-        if (!sent) {
-          res.writeHead(503, { 'Content-Type': 'application/json' });
-          return res.end(JSON.stringify({ ok: false, error: 'Relay socket not ready. Please retry.' }));
-        }
-
-        console.log(`[Agent] 🚀 Pushed file "${fileName}" (${(stat.size / (1024 * 1024)).toFixed(2)} MB) to POCO M6 Pro 5G`);
-        res.writeHead(200, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({
+        }, { cls: 'interactive', ttlS: 120 });
+        if (!sent) return sendJson(res, 503, { ok: false, error: 'Relay socket not ready.' });
+        logger.info('FileTransfer', `Pushed file (${(stat.size / 1024).toFixed(1)} KB) to ${targetPhone}`);
+        sendJson(res, 200, {
           ok: true,
-          fileName: fileName,
+          fileName,
           fileSize: stat.size,
           sizeMb: (stat.size / (1024 * 1024)).toFixed(2),
-          message: `Successfully transferred ${fileName} to POCO M6 Pro 5G`
-        }));
-      } catch (err) {
-        res.writeHead(500, { 'Content-Type': 'application/json' });
-        res.end(JSON.stringify({ ok: false, error: err.message }));
+          message: `Transferred ${fileName} to paired phone`
+        });
+      } catch (e) {
+        sendJson(res, 500, { ok: false, error: e.message });
       }
     });
     return;
   }
 
-  // Status check for hook health & UI status
-  if (req.method === 'GET' && req.url === '/status') {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    return res.end(JSON.stringify({
-      ok: true,
-      relayConnected: isRelayConnected,
-      phoneConnected: isPhoneConnected,
-      peerPhoneId: CONFIG.peerPhoneId,
-      pendingCount: pendingRequests.size
-    }));
+  // Pairing & Supervisor Control Endpoints (Local Authenticated IPC only)
+  if (req.method === 'POST' && req.url === '/pair/start') {
+    try {
+      const p = await startQrPairingSession();
+      sendJson(res, 200, { ok: true, status: p.status, qrUri: p.qrUri, qrDataUrl: p.qrDataUrl, qrTerminal: p.qrTerminal, expiresAt: p.expiresAt });
+    } catch (e) {
+      sendJson(res, 400, { ok: false, error: e.message });
+    }
+    return;
   }
 
-  res.writeHead(404);
-  res.end();
-});
+  if (req.method === 'GET' && req.url === '/pair/state') {
+    if (!activePairing) return sendJson(res, 200, { ok: true, status: 'idle' });
+    sendJson(res, 200, {
+      ok: true,
+      status: activePairing.status,
+      qrUri: activePairing.qrUri,
+      qrDataUrl: activePairing.qrDataUrl,
+      sas: activePairing.sas,
+      phoneId: activePairing.phoneId,
+      phoneName: activePairing.phoneName,
+      expiresAt: activePairing.expiresAt,
+      error: activePairing.error
+    });
+    return;
+  }
 
-ipcServer.listen(CONFIG.localIpcPort, '127.0.0.1', () => {
-  console.log(`[Agent] Local IPC server listening on 127.0.0.1:${CONFIG.localIpcPort}`);
+  if (req.method === 'POST' && req.url === '/pair/confirm') {
+    if (!activePairing || activePairing.status !== 'awaiting_sas') {
+      return sendJson(res, 400, { ok: false, error: 'No active SAS awaiting confirmation' });
+    }
+    const { ticket, phoneId, phoneName, phoneAuthPubPem, phoneDecisionPubPem, phoneE2ePubB64, kD2pB64, kP2dB64 } = activePairing;
+    pairingsMap[phoneId] = {
+      phoneId,
+      deviceName: phoneName || 'Android Phone',
+      phoneAuthPubPem,
+      phoneDecisionPubPem,
+      phoneE2ePubB64: phoneE2ePubB64 || null,
+      kD2pB64: kD2pB64 || null,
+      kP2dB64: kP2dB64 || null,
+      pairedAt: Date.now()
+    };
+    cryptoCore.savePairings(pairingsMap);
+    CONFIG.peerPhoneId = phoneId;
+    try {
+      const cfgPath = getUserConfigPath();
+      if (fs.existsSync(cfgPath)) {
+        const cur = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        cur.peerPhoneId = phoneId;
+        fs.writeFileSync(cfgPath, JSON.stringify(cur, null, 2), { mode: 0o600 });
+      }
+    } catch {}
+
+    activePairing.status = 'confirming_relay';
+    activePairing.psk = null; // Destroy ephemeral secret immediately
+    activePairing.kD2pB64 = null;
+    activePairing.kP2dB64 = null;
+
+    if (relayWs && relayWs.readyState === 1) {
+      relayWs.send(JSON.stringify({ class: 'control', t: 'pair.bind', ticket, peerId: phoneId }));
+    }
+    logger.info('Pair', `Confirmed pairing with ${phoneId} (${phoneName})`);
+    sendJson(res, 200, { ok: true, phoneId, phoneName });
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/pair/abort') {
+    if (activePairing && activePairing.ticket && relayWs && relayWs.readyState === 1) {
+      relayWs.send(JSON.stringify({ class: 'control', t: 'pair.abort', ticket: activePairing.ticket, to: activePairing.phoneId || '' }));
+    }
+    activePairing = null;
+    sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/pair/revoke') {
+    readJsonBodyWithLimit(req, res, (err, body) => {
+      const targetId = (body && body.phoneId) || getActivePhoneId();
+      if (!targetId) return sendJson(res, 400, { ok: false, error: 'No paired device specified' });
+      delete pairingsMap[targetId];
+      cryptoCore.savePairings(pairingsMap);
+      if (relayWs && relayWs.readyState === 1) {
+        relayWs.send(JSON.stringify({ class: 'control', t: 'pair.revoke', peerId: targetId, revokeDevice: true }));
+      }
+      if (CONFIG.peerPhoneId === targetId) CONFIG.peerPhoneId = '';
+      logger.warn('Pair', `Revoked pairing for ${targetId}`);
+      sendJson(res, 200, { ok: true, revoked: targetId });
+    });
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/pause') {
+    remoteActionsPaused = true;
+    systemController.stopAllStreams();
+    logger.warn('Supervisor', 'Remote capabilities PAUSED by desktop user');
+    sendJson(res, 200, { ok: true, paused: true });
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/resume') {
+    remoteActionsPaused = false;
+    logger.info('Supervisor', 'Remote capabilities RESUMED');
+    sendJson(res, 200, { ok: true, paused: false });
+    return;
+  }
+
+  if (req.method === 'POST' && req.url === '/panic') {
+    remoteActionsPaused = true;
+    systemController.stopAllStreams();
+    systemController.stopSentryGuard();
+    for (const pid of Object.keys(pairingsMap)) {
+      if (relayWs && relayWs.readyState === 1) {
+        relayWs.send(JSON.stringify({ class: 'control', t: 'pair.revoke', peerId: pid, revokeDevice: true }));
+      }
+      delete pairingsMap[pid];
+    }
+    cryptoCore.savePairings(pairingsMap);
+    systemController.lockScreen().catch(() => {});
+    logger.warn('Security', 'PANIC invoked: all pairings revoked and workstation locked');
+    sendJson(res, 200, { ok: true, message: 'All pairings revoked and PC locked' });
+    return;
+  }
+
+  if (req.method === 'GET' && req.url === '/status') {
+    return sendJson(res, 200, {
+      ok: true,
+      deviceId: CONFIG.deviceId,
+      keyFingerprint: desktopKeys ? desktopKeys.fp : '',
+      e2eFingerprint: desktopKeys ? desktopKeys.e2eFp : '',
+      relayConnected: isRelayConnected,
+      phoneConnected: isPhoneConnected,
+      paused: remoteActionsPaused,
+      deliveryGraceMs: CONFIG.deliveryGraceMs,
+      peerPhoneId: getActivePhoneId(),
+      pairedPhones: Object.values(pairingsMap).map(p => ({
+        phoneId: p.phoneId,
+        deviceName: p.deviceName,
+        e2eEnabled: Boolean(p.kD2pB64 && p.kP2dB64),
+        pairedAt: p.pairedAt
+      })),
+      pendingCount: pendingRequests.size,
+      capabilities: CONFIG.capabilities
+    });
+  }
+
+  sendJson(res, 404, { ok: false, error: 'Not found' });
 });
 
 function handleHookInvocation(payload, callback) {
   const toolName = payload.toolCall?.name || 'unknown';
   const args = payload.toolCall?.args || {};
+  const cwd = payload.cwd || '';
+  const workspace = payload.workspacePaths?.[0] || '';
   const command = args.CommandLine || JSON.stringify(args);
 
-  console.log(`\n======================================================`);
-  console.log(`[Agent] 🚨 Intercepted Antigravity Tool Call: ${toolName}`);
-  console.log(`[Agent] Command: ${command}`);
-  console.log(`======================================================`);
+  logger.info('Hook', `Intercepted tool=${toolName}`, { command });
 
-  // Auto-allow strictly read-only, non-chained status commands
-  const cmdTrim = (command || '').trim();
-  const hasChainingOrSubshell = /[;&|`$<>()\r\n]/.test(cmdTrim);
-  const harmless = /^(git\s+(status|diff|log)(\s|$)|tasklist(\s|$)|where\.exe(\s|$))/i;
-  if (!hasChainingOrSubshell && harmless.test(cmdTrim)) {
-    console.log(`[Agent] ⚡ Auto-approving read-only status command`);
-    return callback({ decision: 'auto_approve', reason: 'Read-only status check' });
+  if (isSafeReadOnlyCommand(toolName, args)) {
+    logger.info('Hook', 'Auto-approved read-only allowlisted command');
+    return callback({ decision: 'auto_approve', reason: 'Read-only allowlisted command' });
   }
 
-  // If relay is not connected, defer to Antigravity local policy immediately (ADR-007)
+  const targetPhone = getActivePhoneId();
   if (!isRelayConnected || !relayWs || relayWs.readyState !== 1) {
-    console.log(`[Agent] Cloud relay offline -> Deferring to local policy`);
-    return callback({ decision: 'allow', reason: 'Remote bridge offline - deferred to local' });
+    logger.warn('Hook', `Relay offline -> failMode=${CONFIG.failMode}`);
+    return callback({ decision: getFailDeferDecision(), reason: 'Remote bridge offline' });
+  }
+  if (!targetPhone || !pairingsMap[targetPhone]) {
+    logger.warn('Hook', `No paired phone configured -> failMode=${CONFIG.failMode}`);
+    return callback({ decision: getFailDeferDecision(), reason: 'No paired phone' });
+  }
+  if (!isPhoneConnected && !ALLOW_PUSH_WAKE) {
+    logger.warn('Hook', `Phone offline -> failMode=${CONFIG.failMode}`);
+    return callback({ decision: getFailDeferDecision(), reason: 'Phone offline' });
   }
 
-  // If phone is not connected, do NOT wait! Defer to laptop policy immediately
-  if (!isPhoneConnected) {
-    console.log(`[Agent] ⚠️ Phone is not connected -> Deferring to local policy`);
-    return callback({ decision: 'allow', reason: 'Phone not connected - deferred to local' });
-  }
+  const rid = 'req_' + crypto.randomBytes(16).toString('hex');
+  const deadlineNs = process.hrtime.bigint() + BigInt(CONFIG.approvalTimeoutMs) * 1000000n;
+  const expMs = Date.now() + CONFIG.approvalTimeoutMs;
 
-  const rid = 'req_' + crypto.randomUUID().substring(0, 8);
-  const deadline = Date.now() + CONFIG.approvalTimeoutMs;
-
-  // Compute canonical digest
-  const digest = crypto.createHash('sha256').update(JSON.stringify({
+  const digest = cryptoCore.computeDecisionDigest({
     tool: toolName,
-    args: args,
-    cwd: payload.cwd || '',
-    rid: rid
-  })).digest('hex');
+    args,
+    cwd,
+    workspace,
+    rid
+  });
 
-  // Build message to phone
-  const appMsg = {
+  const payloadBody = {
     t: 'approval.request',
-    rid: rid,
+    rid,
     body: {
-      digest: digest,
+      digest,
+      exp: expMs,
       tool: toolName,
-      command: command,
-      args: args,
-      cwd: payload.cwd || '',
-      workspace: payload.workspacePaths?.[0] || '',
+      command,
+      args,
+      cwd,
+      workspace,
       conversation: payload.conversationId || '',
       remaining_ms: CONFIG.approvalTimeoutMs
     }
   };
 
-  // Send envelope to phone via relay
-  seqCounter++;
-  const envelope = {
-    v: 1,
-    msg_id: 'msg_' + crypto.randomUUID().substring(0, 8),
-    from: CONFIG.deviceId,
-    to: CONFIG.peerPhoneId,
-    seq: seqCounter,
-    class: 'interactive',
-    ttl_s: Math.round(CONFIG.approvalTimeoutMs / 1000),
-    push: true,
-    payload: appMsg
-  };
+  let deliveryTimer = null;
+  if (CONFIG.deliveryGraceMs > 0) {
+    deliveryTimer = setTimeout(() => {
+      const item = pendingRequests.get(rid);
+      if (item && !item.delivered) {
+        pendingRequests.delete(rid);
+        if (item.timeoutTimer) clearTimeout(item.timeoutTimer);
+        logger.warn('Hook', `No phone receipt within ${CONFIG.deliveryGraceMs}ms for ${rid.slice(0, 12)} -> failing open safely (${CONFIG.failMode})`);
+        callback({ decision: getFailDeferDecision(), reason: `Phone unresponsive (${Math.round(CONFIG.deliveryGraceMs / 1000)}s delivery receipt timeout)` });
+        sendToPeer(targetPhone, {
+          t: 'approval.cancel',
+          rid,
+          body: { reason: 'no_receipt' }
+        }, { cls: 'control', ttlS: 30, noQueue: true });
+      }
+    }, CONFIG.deliveryGraceMs);
+  }
 
-  // Set timeout fallback
   const timeoutTimer = setTimeout(() => {
-    if (pendingRequests.has(rid)) {
-      console.log(`[Agent] ⏱️ Request ${rid} timed out waiting for phone decision -> Deferring to local`);
-      const req = pendingRequests.get(rid);
+    const item = pendingRequests.get(rid);
+    if (item) {
       pendingRequests.delete(rid);
-      req.resolve({ decision: 'allow', reason: 'Remote approval timed out' });
-
-      // Notify phone that request expired
-      safeRelaySend({
-        v: 1,
-        msg_id: 'exp_' + crypto.randomUUID().substring(0, 8),
-        from: CONFIG.deviceId,
-        to: CONFIG.peerPhoneId,
-        seq: ++seqCounter,
-        class: 'control',
-        payload: { t: 'approval.expired', rid: rid }
-      });
+      if (item.deliveryTimer) clearTimeout(item.deliveryTimer);
+      logger.warn('Hook', `Request ${rid.slice(0, 12)} expired -> failMode=${CONFIG.failMode}`);
+      callback({ decision: getFailDeferDecision(), reason: 'Remote approval timed out' });
+      sendToPeer(targetPhone, { t: 'approval.expired', rid }, { cls: 'control', ttlS: 30 });
     }
   }, CONFIG.approvalTimeoutMs);
 
-  // Register in pending map
   pendingRequests.set(rid, {
     resolve: callback,
-    deadline: deadline,
-    toolCall: payload.toolCall,
-    timeoutTimer: timeoutTimer
+    digest,
+    deadlineNs,
+    timeoutTimer,
+    deliveryTimer,
+    delivered: false,
+    targetPhone
   });
 
-  if (!safeRelaySend(envelope)) {
-    console.error(`[Agent] Failed to send to relay`);
+  const sent = sendToPeer(targetPhone, payloadBody, {
+    cls: 'interactive',
+    ttlS: Math.round(CONFIG.approvalTimeoutMs / 1000),
+    push: true
+  });
+
+  if (!sent) {
     clearTimeout(timeoutTimer);
+    if (deliveryTimer) clearTimeout(deliveryTimer);
     pendingRequests.delete(rid);
-    return callback({ decision: 'allow', reason: 'Failed to route to phone - deferred to local' });
+    return callback({ decision: getFailDeferDecision(), reason: 'Failed to send over relay' });
   }
-  console.log(`[Agent] Forwarded request ${rid} to Phone via Relay... Waiting for decision.`);
 }
 
 function safeRelaySend(obj) {
@@ -343,26 +573,107 @@ function safeRelaySend(obj) {
   try {
     relayWs.send(JSON.stringify(obj));
     return true;
-  } catch (err) {
-    console.error(`[Agent] Relay send failed:`, err.message);
+  } catch {
+    return false;
+  }
+}
+
+function sendToPeer(toDeviceId, payloadObj, opts = {}) {
+  if (!toDeviceId) return false;
+  const cls = opts.cls || 'interactive';
+  const ttlS = opts.ttlS || 60;
+  const msgId = opts.msgId || ('msg_' + crypto.randomUUID());
+  const seq = nextOutboundSeq();
+  const peer = pairingsMap[toDeviceId];
+
+  const base = {
+    msg_id: msgId,
+    from: CONFIG.deviceId,
+    to: toDeviceId,
+    seq,
+    class: cls,
+    ttl_s: ttlS,
+    ...(opts.push ? { push: true } : {}),
+    ...(opts.noQueue ? { no_queue: true } : {})
+  };
+
+  if (peer && peer.kD2pB64) {
+    base.v = 2;
+    base.enc = cryptoCore.encryptEnvelopePayload({
+      v: 2,
+      from: CONFIG.deviceId,
+      to: toDeviceId,
+      seq,
+      cls,
+      payloadObj,
+      keyB64: peer.kD2pB64
+    });
+  } else {
+    base.v = 1;
+    base.payload = payloadObj;
+  }
+
+  return safeRelaySend(base);
+}
+
+let streamSeqCounter = 0;
+function sendBinaryStreamFrame(streamType, toDeviceId, jpegBuf) {
+  if (!isRelayConnected || !isPhoneConnected || !relayWs || relayWs.readyState !== 1) return false;
+  if (relayWs.bufferedAmount > 256 * 1024) return false;
+
+  streamSeqCounter++;
+  const peer = pairingsMap[toDeviceId];
+  const streamByte = streamType === 'camera' ? 0x02 : 0x01;
+  let bodyBuf = jpegBuf;
+  let encFlag = 0x00;
+
+  if (peer && peer.kD2pB64) {
+    encFlag = 0x01;
+    bodyBuf = cryptoCore.encryptStreamBytes({
+      plainBytes: jpegBuf,
+      from: CONFIG.deviceId,
+      to: toDeviceId,
+      seq: streamSeqCounter,
+      streamTypeByte: streamByte,
+      keyB64: peer.kD2pB64
+    });
+  }
+
+  const metaBuf = Buffer.from(JSON.stringify({
+    from: CONFIG.deviceId,
+    to: toDeviceId,
+    seq: streamSeqCounter
+  }), 'utf8');
+
+  const header = Buffer.allocUnsafe(8);
+  header[0] = 0x42; header[1] = 0x52; header[2] = 0x4D; header[3] = 0x53;
+  header[4] = streamByte;
+  header[5] = encFlag;
+  header.writeUInt16BE(metaBuf.length, 6);
+
+  try {
+    relayWs.send(Buffer.concat([header, metaBuf, bodyBuf]), { binary: true });
+    return true;
+  } catch {
     return false;
   }
 }
 
 // ==========================================
-// 2. Connect to Cloud Relay via WebSocket
+// 2. Relay WebSocket Client with Challenge-Response
 // ==========================================
 let reconnectTimer = null;
 let reconnectAttempt = 0;
 
-function scheduleReconnect() {
+function scheduleReconnect(minDelayMs = 0) {
   if (reconnectTimer) return;
-  const delay = Math.min(20000, 1500 * Math.pow(1.5, Math.min(reconnectAttempt, 6)));
+  const exp = Math.min(25000, 1500 * Math.pow(1.5, Math.min(reconnectAttempt, 6)));
+  const delay = Math.max(minDelayMs, Math.round(exp) + Math.floor(Math.random() * 800));
   reconnectAttempt++;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
     connectToRelay();
-  }, Math.round(delay));
+  }, delay);
 }
 
 function connectToRelay() {
@@ -370,33 +681,27 @@ function connectToRelay() {
     clearTimeout(reconnectTimer);
     reconnectTimer = null;
   }
-  const wsUrl = `${CONFIG.relayUrl}?deviceId=${CONFIG.deviceId}&role=desktop`;
-  console.log(`[Agent] Connecting to Relay: ${wsUrl}...`);
 
+  const wsUrl = `${CONFIG.relayUrl}?deviceId=${encodeURIComponent(CONFIG.deviceId)}&role=desktop`;
   try {
     const ws = new WebSocket(wsUrl);
     let pingInterval = null;
     let isAlive = true;
 
-    ws.on('pong', () => {
-      isAlive = true;
-    });
+    ws.on('pong', () => { isAlive = true; });
 
     ws.onopen = () => {
       if (relayWs && relayWs !== ws) {
         try { relayWs.terminate(); } catch {}
       }
-      console.log(`[Agent] ✅ Connected to Cloud Relay as ${CONFIG.deviceId}`);
       relayWs = ws;
-      isRelayConnected = true;
-      isPhoneConnected = false; // Re-learn fresh peer presence from Relay
-      reconnectAttempt = 0;
+      isRelayConnected = false; // Flipped to true strictly on auth.ok
+      isPhoneConnected = false;
 
       if (pingInterval) clearInterval(pingInterval);
       pingInterval = setInterval(() => {
         if (ws.readyState !== 1) return;
         if (!isAlive) {
-          console.log(`[Agent] ⚠️ Relay heartbeat missed (pong timeout). Reconnecting...`);
           clearInterval(pingInterval);
           try { ws.terminate(); } catch {}
           return;
@@ -409,270 +714,641 @@ function connectToRelay() {
     ws.onmessage = (event) => {
       isAlive = true;
       try {
-        const envelope = JSON.parse(event.data);
-        handleIncomingEnvelope(envelope);
-      } catch (err) {
-        console.error(`[Agent] Error parsing relay envelope:`, err.message);
-      }
+        const msg = JSON.parse(event.data);
+        if (msg && msg.class === 'control' && typeof msg.t === 'string') {
+          handleControlMessage(ws, msg);
+          return;
+        }
+        if (isRelayConnected) {
+          handleIncomingEnvelope(msg);
+        }
+      } catch {}
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       if (pingInterval) clearInterval(pingInterval);
       if (relayWs === ws || relayWs === null) {
-        console.log(`[Agent] Relay connection closed. Scheduling reconnect...`);
         isRelayConnected = false;
         isPhoneConnected = false;
         relayWs = null;
-        scheduleReconnect();
+        systemController.stopAllStreams();
+        if (ev && ev.code === 4002) {
+          logger.warn('Relay', 'Displaced by duplicate desktop instance (4002); backing off 15s');
+          scheduleReconnect(15000);
+        } else if (ev && ev.code === 4003) {
+          logger.error('Relay', `Auth failed (${ev.reason || '4003'}); retrying in 10s`);
+          scheduleReconnect(10000);
+        } else {
+          scheduleReconnect();
+        }
       }
     };
 
-    ws.onerror = () => {
-      // onclose handles reconnect
-    };
+    ws.onerror = () => {};
   } catch (err) {
-    console.error(`[Agent] Connection error:`, err.message);
+    logger.error('Relay', `Connect exception: ${err.message}`);
     isRelayConnected = false;
     isPhoneConnected = false;
+    systemController.stopAllStreams();
     scheduleReconnect();
   }
 }
 
-// ==========================================
-// 3. Handle Messages from Phone & Relay
-// ==========================================
-async function handleIncomingEnvelope(envelope) {
-  // Presence notifications (phone online/offline)
-  if (envelope.class === 'presence') {
-    if (envelope.device === CONFIG.peerPhoneId) {
-      isPhoneConnected = (envelope.status === 'online');
-      console.log(`[Agent] 📱 Peer phone (${CONFIG.peerPhoneId}) is now: ${envelope.status.toUpperCase()}`);
+function handleControlMessage(ws, msg) {
+  if (msg.t === 'auth.challenge') {
+    const sig = cryptoCore.signRelayChallenge(desktopKeys.authPrivPem, msg.nonce, CONFIG.deviceId, 'desktop');
+    ws.send(JSON.stringify({
+      class: 'control',
+      t: 'auth.response',
+      v: 1,
+      deviceId: CONFIG.deviceId,
+      role: 'desktop',
+      alg: 'ed25519',
+      pubPem: desktopKeys.authPubPem,
+      sig,
+      enrollToken: CONFIG.authToken
+    }));
+    return;
+  }
+
+  if (msg.t === 'auth.ok') {
+    isRelayConnected = true;
+    reconnectAttempt = 0;
+    logger.info('Relay', `Crypto-authenticated as ${CONFIG.deviceId} (fp: ${desktopKeys.fp.slice(0, 12)})`);
+    const trustedPeers = Object.values(pairingsMap)
+      .filter(p => p && p.phoneId && p.phoneAuthPubPem)
+      .map(p => ({ phoneId: p.phoneId, phoneAuthPubPem: p.phoneAuthPubPem }));
+    if (trustedPeers.length > 0 && CONFIG.authToken) {
+      ws.send(JSON.stringify({
+        class: 'control',
+        t: 'pair.sync_trusted',
+        enrollToken: CONFIG.authToken,
+        peers: trustedPeers
+      }));
     }
     return;
   }
 
-  const payload = envelope.payload;
-  if (!payload || !payload.t) return;
-
-  // Case A: Phone sent Approval Decision (Allow / Deny)
-  if (payload.t === 'approval.decision') {
-    const rid = payload.rid;
-    const decision = payload.body?.decision; // 'allow' or 'deny'
-
-    console.log(`[Agent] 📩 Received phone decision for ${rid}: ${decision?.toUpperCase()}`);
-
-    if (pendingRequests.has(rid)) {
-      const item = pendingRequests.get(rid);
-      pendingRequests.delete(rid);
-      if (item.timeoutTimer) clearTimeout(item.timeoutTimer);
-
-      if (decision === 'allow') {
-        item.resolve({
-          decision: 'auto_approve',
-          reason: 'Approved remotely by phone'
-        });
-        console.log(`[Agent] 🟢 Responded to Antigravity: auto_approve!`);
-      } else {
-        item.resolve({
-          decision: 'deny',
-          reason: 'Denied remotely from mobile phone'
-        });
-        console.log(`[Agent] 🔴 Responded to Antigravity: deny!`);
-      }
+  if (msg.t === 'pair.ticket') {
+    if (activePairing && activePairing._ticketResolve) {
+      const fn = activePairing._ticketResolve;
+      activePairing._ticketResolve = null;
+      fn(msg);
     }
+    return;
   }
 
-  // Case B: Phone requested a Remote Action (Lock, List Apps, Close App, System Stats, Screen Sleep, Volume)
-  if (payload.t === 'action.request') {
-    const action = payload.body?.action;
-    const args = payload.body?.args || {};
-    const rid = payload.rid;
+  if (msg.t === 'pair.error') {
+    if (activePairing && activePairing._ticketResolve) {
+      const fn = activePairing._ticketResolve;
+      activePairing._ticketResolve = null;
+      fn({ error: msg.error });
+    } else if (activePairing) {
+      activePairing.status = 'error';
+      activePairing.error = msg.error || 'Pairing failed';
+    }
+    return;
+  }
 
-    console.log(`[Agent] ⚡ Executing remote action from phone: ${action}`);
+  if (msg.t === 'pair.hello') {
+    if (!activePairing || activePairing.ticket !== msg.ticket) return;
+    const b = msg.body || {};
+    if (!b.phoneId || !b.phoneAuthPubPem || !b.phoneDecisionPubPem) {
+      activePairing.status = 'error';
+      activePairing.error = 'Malformed pair.hello payload';
+      return;
+    }
+    activePairing.phoneId = b.phoneId;
+    activePairing.phoneName = b.deviceName || 'Android Phone';
+    activePairing.phoneAuthPubPem = b.phoneAuthPubPem;
+    activePairing.phoneDecisionPubPem = b.phoneDecisionPubPem;
+    activePairing.phoneE2ePubB64 = b.phoneE2ePubB64 || null;
 
-    let result = { ok: false, error: 'Unknown action' };
-
-    try {
-      if (action === 'lock') {
-        result = await systemController.lockScreen();
-      } else if (action === 'sleep_display') {
-        result = await systemController.sleepDisplay();
-      } else if (action === 'wake_display') {
-        result = await systemController.wakeDisplay();
-      } else if (action === 'toggle_mute') {
-        result = await systemController.toggleMute();
-      } else if (action === 'adjust_volume') {
-        result = await systemController.adjustVolume(Boolean(args.isUp));
-      } else if (action === 'set_volume') {
-        result = await systemController.setVolume(args.percent);
-      } else if (action === 'list_apps') {
-        result = await systemController.listRunningApps();
-      } else if (action === 'close_app') {
-        result = await systemController.closeApp(args.pid, args.force);
-      } else if (action === 'system_stats') {
-        result = await systemController.getSystemStats();
-      } else if (action === 'screenshot') {
-        result = await systemController.takeScreenshot(args.maxWidth || 1024, args.quality || 65);
-      } else if (action === 'peek') {
-        result = await systemController.takeScreenshot(args.maxWidth || 720, args.quality || 45);
-      } else if (action === 'get_clipboard') {
-        result = await systemController.getClipboard();
-      } else if (action === 'set_clipboard') {
-        isUpdatingClipboardFromPhone = true;
-        lastSeenClipboard = args.text || '';
-        result = await systemController.setClipboard(args.text);
-        setTimeout(() => { isUpdatingClipboardFromPhone = false; }, 2500);
-      } else if (action === 'paste_to_pc') {
-        isUpdatingClipboardFromPhone = true;
-        lastSeenClipboard = args.text || '';
-        result = await systemController.pasteClipboard(args.text);
-        setTimeout(() => { isUpdatingClipboardFromPhone = false; }, 2500);
-      } else if (action === 'unlock') {
-        result = await systemController.unlockWorkstation(args.pin);
-      } else if (action === 'save_file') {
-        result = await systemController.saveFile(args.name, args.base64);
-      } else if (action === 'list_pc_files') {
-        result = await systemController.listPcFiles();
-      } else if (action === 'get_pc_file') {
-        result = await systemController.getPcFile(args.name);
-      } else if (action === 'get_volume') {
-        result = await systemController.getVolumeState();
-      } else if (action === 'sentry_peek') {
-        result = await systemController.getStealthCamPeek();
-      } else if (action === 'sentry_start') {
-        result = await systemController.startSentryGuard(args.threshold);
-      } else if (action === 'sentry_stop') {
-        result = systemController.stopSentryGuard();
-      } else if (action === 'sentry_status') {
-        result = { ok: true, armed: systemController.isSentryArmed(), message: systemController.isSentryArmed() ? 'Sentry Armed' : 'Sentry Disarmed' };
+    if (b.phoneE2ePubB64 && desktopKeys.e2ePrivB64) {
+      try {
+        const sessKeys = cryptoCore.deriveE2eeSessionKeys({
+          myE2ePrivB64: desktopKeys.e2ePrivB64,
+          peerE2ePubB64: b.phoneE2ePubB64,
+          pskHex: activePairing.psk,
+          ticket: activePairing.ticket,
+          desktopId: CONFIG.deviceId,
+          phoneId: b.phoneId
+        });
+        activePairing.kD2pB64 = sessKeys.kD2pB64;
+        activePairing.kP2dB64 = sessKeys.kP2dB64;
+      } catch (e) {
+        activePairing.status = 'error';
+        activePairing.error = 'E2EE key derivation failed: ' + e.message;
+        return;
       }
-    } catch (err) {
-      result = { ok: false, error: err.message || String(err) };
     }
 
-    // Send action result back to phone
-    seqCounter++;
-    const sent = safeRelaySend({
-      v: 1,
-      msg_id: 'act_res_' + crypto.randomUUID().substring(0, 8),
-      from: CONFIG.deviceId,
-      to: envelope.from || CONFIG.peerPhoneId,
-      seq: seqCounter,
-      class: 'interactive',
-      ttl_s: 60,
-      payload: {
-        t: 'action.result',
-        rid: rid,
-        body: result
+    activePairing.sas = cryptoCore.derivePairingSas(
+      activePairing.psk,
+      desktopKeys.authPubPem,
+      b.phoneAuthPubPem,
+      activePairing.ticket
+    );
+    activePairing.status = 'awaiting_sas';
+
+    ws.send(JSON.stringify({
+      class: 'control',
+      t: 'pair.hello_ack',
+      ticket: activePairing.ticket,
+      to: b.phoneId,
+      body: {
+        desktopId: CONFIG.deviceId,
+        desktopAuthPubPem: desktopKeys.authPubPem,
+        desktopE2ePubB64: desktopKeys.e2ePubB64 || '',
+        desktopName: os.hostname()
       }
-    });
-    if (sent) {
-      console.log(`[Agent] Returned action result for ${action} to phone.`);
+    }));
+    logger.info('Pair', `Phone ${b.phoneId} connected (E2EE=${Boolean(activePairing.kD2pB64)}); SAS ready (${activePairing.sas})`);
+    return;
+  }
+
+  if (msg.t === 'pair.abort') {
+    if (activePairing && activePairing.ticket === msg.ticket) {
+      activePairing.status = 'aborted';
+      activePairing.error = 'Aborted by phone';
     }
+    return;
+  }
+
+  if (msg.t === 'pair.bound') {
+    if (activePairing && activePairing.phoneId === msg.phoneId) {
+      activePairing.status = 'bound';
+    }
+    isPhoneConnected = true;
+    logger.info('Pair', `Relay confirmed binding with ${msg.phoneId}`);
+    return;
+  }
+
+  if (msg.t === 'pair.revoked') {
+    const target = msg.peerId || msg.by;
+    if (target && pairingsMap[target]) {
+      delete pairingsMap[target];
+      cryptoCore.savePairings(pairingsMap);
+    }
+    if (target === getActivePhoneId()) isPhoneConnected = false;
+    logger.warn('Pair', `Pairing revoked (${target || 'unknown'})`);
   }
 }
 
 // ==========================================
-// 4. Render Free Tier Keep-Alive Heartbeat
+// 3. Schema-Validated Action Registry & Envelopes
 // ==========================================
-// Prevents Render from sleeping after 15m of inactivity by pinging /healthz every 10m
+function validateArgs(schema, rawArgs) {
+  const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) ? rawArgs : {};
+  const clean = {};
+  if (!schema) return clean;
+  for (const [key, rule] of Object.entries(schema)) {
+    const val = args[key];
+    if (val === undefined || val === null) {
+      if (rule.required) throw new Error(`Missing required arg "${key}"`);
+      if (rule.default !== undefined) clean[key] = rule.default;
+      continue;
+    }
+    if (rule.type === 'int') {
+      const n = Number(val);
+      if (!Number.isFinite(n)) throw new Error(`Invalid number "${key}"`);
+      clean[key] = Math.max(rule.min, Math.min(rule.max, Math.round(n)));
+    } else if (rule.type === 'boolean') {
+      clean[key] = Boolean(val);
+    } else if (rule.type === 'string') {
+      if (typeof val !== 'string') throw new Error(`Invalid string "${key}"`);
+      if (val.length > rule.maxLength) throw new Error(`"${key}" exceeds ${rule.maxLength} chars`);
+      clean[key] = val;
+    }
+  }
+  return clean;
+}
+
+const ACTION_REGISTRY = {
+  lock: { cap: 'lock', schema: {}, run: () => systemController.lockScreen() },
+  system_stats: {
+    cap: 'system_stats',
+    schema: {},
+    run: async () => {
+      const res = await systemController.getSystemStats();
+      if (res && res.stats) {
+        res.stats.capabilities = CONFIG.capabilities;
+        res.stats.deviceId = CONFIG.deviceId;
+      }
+      return res;
+    }
+  },
+  sleep_display: { cap: 'display_audio', schema: {}, run: () => systemController.sleepDisplay() },
+  wake_display: { cap: 'display_audio', schema: {}, run: () => systemController.wakeDisplay() },
+  toggle_mute: { cap: 'display_audio', schema: {}, run: () => systemController.toggleMute() },
+  get_volume: { cap: 'display_audio', schema: {}, run: () => systemController.getVolumeState() },
+  adjust_volume: { cap: 'display_audio', schema: { isUp: { type: 'boolean', required: true } }, run: (a) => systemController.adjustVolume(a.isUp) },
+  set_volume: { cap: 'display_audio', schema: { percent: { type: 'int', min: 0, max: 100, required: true } }, run: (a) => systemController.setVolume(a.percent) },
+  list_apps: { cap: 'process_control', schema: {}, run: () => systemController.listRunningApps() },
+  close_app: {
+    cap: 'process_control',
+    schema: { pid: { type: 'int', min: 5, max: 4194304, required: true }, force: { type: 'boolean', default: false } },
+    run: (a) => systemController.closeApp(a.pid, a.force)
+  },
+  screenshot: {
+    cap: 'screenshot',
+    schema: { maxWidth: { type: 'int', min: 320, max: 1280, default: 1024 }, quality: { type: 'int', min: 25, max: 85, default: 65 } },
+    run: (a) => systemController.takeScreenshot(a.maxWidth, a.quality)
+  },
+  peek: {
+    cap: 'screenshot',
+    schema: { maxWidth: { type: 'int', min: 320, max: 1280, default: 720 }, quality: { type: 'int', min: 25, max: 85, default: 45 } },
+    run: (a) => systemController.takeScreenshot(a.maxWidth, a.quality)
+  },
+  get_clipboard: { cap: 'clipboard', schema: {}, run: () => systemController.getClipboard() },
+  set_clipboard: { cap: 'clipboard', schema: { text: { type: 'string', maxLength: 100000, required: true } }, run: async (a) => {
+    isUpdatingClipboardFromPhone = true;
+    lastSeenClipboard = a.text;
+    const r = await systemController.setClipboard(a.text);
+    setTimeout(() => { isUpdatingClipboardFromPhone = false; }, 2500);
+    return r;
+  }},
+  save_file: {
+    cap: 'files',
+    schema: { name: { type: 'string', maxLength: 200, required: true }, base64: { type: 'string', maxLength: 12000000, required: true } },
+    run: (a) => systemController.saveFile(a.name, a.base64)
+  },
+  list_pc_files: { cap: 'files', schema: {}, run: () => systemController.listPcFiles() },
+  get_pc_file: { cap: 'files', schema: { name: { type: 'string', maxLength: 200, required: true } }, run: (a) => systemController.getPcFile(a.name) },
+  sentry_peek: { cap: 'camera', schema: {}, run: () => systemController.getStealthCamPeek() },
+  sentry_start: { cap: 'camera', schema: { threshold: { type: 'int', min: 60, max: 350, default: 110 } }, run: (a) => systemController.startSentryGuard(a.threshold) },
+  sentry_stop: { cap: 'camera', schema: {}, run: () => systemController.stopSentryGuard() },
+  sentry_status: {
+    cap: 'approvals',
+    schema: {},
+    run: () => ({
+      ok: true,
+      armed: systemController.isSentryArmed(),
+      cameraEnabled: Boolean(CONFIG.capabilities.camera),
+      message: systemController.isSentryArmed() ? 'Sentry Armed' : 'Sentry Disarmed'
+    })
+  }
+};
+
+function sendApprovalAck(toDeviceId, rid, state) {
+  sendToPeer(toDeviceId, { t: 'approval.ack', rid, body: { state } }, { cls: 'control', ttlS: 30 });
+}
+
+function recordDecryptFailure(peerId) {
+  const now = Date.now();
+  const windowMs = 10 * 60 * 1000;
+  const arr = (decryptFailureTracker.get(peerId) || []).filter(ts => now - ts <= windowMs);
+  arr.push(now);
+  decryptFailureTracker.set(peerId, arr);
+  if (arr.length >= 5) {
+    remoteActionsPaused = true;
+    systemController.stopAllStreams();
+    logger.error('Security', `Poison threshold hit (${arr.length} AEAD failures in 10m from ${peerId}); remote actions QUARANTINED`);
+  }
+}
+
+async function handleIncomingEnvelope(envelope) {
+  if (envelope.class === 'ack') {
+    return;
+  }
+  if (envelope.class === 'presence') {
+    if (pairingsMap[envelope.device] || envelope.device === getActivePhoneId()) {
+      isPhoneConnected = (envelope.status === 'online');
+      logger.info('Presence', `Paired phone ${envelope.device} is ${envelope.status.toUpperCase()}`);
+      if (!isPhoneConnected) systemController.stopAllStreams();
+    }
+    return;
+  }
+
+  // Step 1: Must originate from an explicitly paired phone in our pinned keyring
+  const senderPeer = envelope.from && pairingsMap[envelope.from] ? pairingsMap[envelope.from] : null;
+  if (!senderPeer) {
+    logger.warn('Security', `Dropped message from unpaired/unknown sender: ${envelope.from}`);
+    return;
+  }
+
+  // Step 2: Check monotonic seq BEFORE updating highest_seq (update ONLY after AEAD verifies!)
+  const msgSeq = Number(envelope.seq);
+  const prevHigh = Number(seqState.inboundHighest[envelope.from] || 0);
+  if (!Number.isInteger(msgSeq) || msgSeq <= prevHigh) {
+    logger.warn('Replay', `Rejected non-monotonic seq=${envelope.seq} <= ${prevHigh} from ${envelope.from}`);
+    if (envelope.payload?.t === 'approval.decision' && envelope.payload?.rid) {
+      sendApprovalAck(envelope.from, envelope.payload.rid, 'replay_seq');
+    }
+    return;
+  }
+
+  // Step 3: E2EE Decrypt & AAD Verify when session key is established (reject plaintext downgrades!)
+  let payload = null;
+  if (senderPeer.kP2dB64) {
+    if (envelope.v !== 2 || !envelope.enc) {
+      logger.warn('Security', `Rejected unencrypted v=${envelope.v} downgrade attempt from E2EE peer ${envelope.from}`);
+      recordDecryptFailure(envelope.from);
+      return;
+    }
+    try {
+      payload = cryptoCore.decryptEnvelopePayload({
+        v: envelope.v,
+        from: envelope.from,
+        to: envelope.to,
+        seq: msgSeq,
+        cls: envelope.class || 'interactive',
+        enc: envelope.enc,
+        keyB64: senderPeer.kP2dB64
+      });
+    } catch (decErr) {
+      logger.warn('Security', `AEAD decrypt failed from ${envelope.from} (seq=${msgSeq}): ${decErr.message}`);
+      recordDecryptFailure(envelope.from);
+      return;
+    }
+  } else {
+    payload = envelope.payload;
+  }
+
+  if (envelope.msg_id && !trackSeenMsgId(envelope.msg_id)) {
+    return;
+  }
+
+  // Persist monotonic high watermark only AFTER cryptographic verification succeeded
+  seqState.inboundHighest[envelope.from] = msgSeq;
+  cryptoCore.saveSeqState(seqState);
+
+  if (!payload || !payload.t) return;
+
+  if (payload.t === 'approval.receipt' && payload.rid) {
+    const item = pendingRequests.get(payload.rid);
+    if (item && !item.delivered) {
+      item.delivered = true;
+      if (item.deliveryTimer) {
+        clearTimeout(item.deliveryTimer);
+        item.deliveryTimer = null;
+      }
+      logger.info('Approval', `Phone receipt confirmed for ${payload.rid.slice(0, 12)}`);
+    }
+    return;
+  }
+
+  if (payload.t === 'stream.start') {
+    const streamType = payload.body?.stream === 'camera' ? 'camera' : 'screen';
+    const requiredCap = streamType === 'camera' ? 'camera' : 'stream_screen';
+    if (remoteActionsPaused || !CONFIG.capabilities[requiredCap]) {
+      sendToPeer(envelope.from, {
+        t: 'action.result',
+        rid: payload.rid || '',
+        body: { ok: false, error: remoteActionsPaused ? 'Remote control is paused' : `Capability "${requiredCap}" disabled on desktop` }
+      }, { cls: 'interactive', ttlS: 30 });
+      return;
+    }
+    try {
+      await systemController.startMediaStream(streamType, payload.body || {}, (jpegBuf) => {
+        sendBinaryStreamFrame(streamType, envelope.from, jpegBuf);
+      });
+    } catch (err) {
+      logger.error('Stream', `Failed to start ${streamType}: ${err.error || err.message}`);
+    }
+    return;
+  }
+
+  if (payload.t === 'stream.heartbeat') {
+    systemController.heartbeatMediaStream(payload.body?.stream === 'camera' ? 'camera' : 'screen');
+    return;
+  }
+  if (payload.t === 'stream.stop') {
+    systemController.stopMediaStream(payload.body?.stream === 'camera' ? 'camera' : 'screen');
+    return;
+  }
+
+  // Strictly verified cryptographic approval decisions (PROTOCOL_SPEC §7)
+  if (payload.t === 'approval.decision') {
+    const rid = payload.rid;
+    const body = payload.body || {};
+    const decision = body.decision;
+
+    if (!rid || (decision !== 'allow' && decision !== 'deny')) {
+      return sendApprovalAck(envelope.from, rid || '', 'invalid');
+    }
+
+    const item = pendingRequests.get(rid);
+    if (!item) {
+      return sendApprovalAck(envelope.from, rid, 'unknown');
+    }
+
+    // Burn single-use rid immediately
+    pendingRequests.delete(rid);
+    if (item.timeoutTimer) clearTimeout(item.timeoutTimer);
+    if (item.deliveryTimer) clearTimeout(item.deliveryTimer);
+
+    if (process.hrtime.bigint() > item.deadlineNs || (body.exp && Date.now() > Number(body.exp))) {
+      item.resolve({ decision: getFailDeferDecision(), reason: 'Approval expired' });
+      logger.warn('Approval', `Expired approval decision for ${rid.slice(0, 12)}`);
+      return sendApprovalAck(envelope.from, rid, 'expired');
+    }
+
+    if (decision === 'deny') {
+      item.resolve({ decision: 'deny', reason: 'Denied remotely from paired phone' });
+      logger.info('Approval', `Denied request ${rid.slice(0, 12)}`);
+      return sendApprovalAck(envelope.from, rid, 'accepted');
+    }
+
+    // Allow MUST verify phone digest AND per-use hardware ECDSA signature!
+    if (!timingSafeEqualStr(String(body.digest || ''), item.digest)) {
+      logger.warn('Security', `Digest mismatch on Allow for ${rid.slice(0, 12)}!`);
+      item.resolve({ decision: getFailDeferDecision(), reason: 'Digest mismatch rejected' });
+      return sendApprovalAck(envelope.from, rid, 'digest_mismatch');
+    }
+
+    const validSig = cryptoCore.verifyDecisionSignature({
+      rid,
+      digest: item.digest,
+      decision: 'allow',
+      expMs: body.exp,
+      phoneId: envelope.from,
+      sigB64: body.sig,
+      phoneDecisionPubPem: senderPeer.phoneDecisionPubPem
+    });
+
+    if (!validSig) {
+      logger.warn('Security', `Invalid or missing hardware biometric signature on Allow for ${rid.slice(0, 12)}!`);
+      item.resolve({ decision: getFailDeferDecision(), reason: 'Invalid biometric cryptographic signature' });
+      return sendApprovalAck(envelope.from, rid, 'bad_sig');
+    }
+
+    item.resolve({ decision: 'auto_approve', reason: 'Biometric ECDSA verified approval' });
+    logger.info('Approval', `Verified cryptographic Allow for ${rid.slice(0, 12)}`);
+    return sendApprovalAck(envelope.from, rid, 'accepted');
+  }
+
+  if (payload.t === 'action.request') {
+    const action = payload.body?.action;
+    const rawArgs = payload.body?.args || {};
+    const rid = payload.rid;
+    const exp = Number(payload.body?.exp || 0);
+
+    let result = { ok: false, error: `Unknown or removed action: ${action}` };
+
+    if (remoteActionsPaused && action !== 'lock' && action !== 'system_stats') {
+      result = { ok: false, error: 'Remote actions are paused on workstation' };
+    } else if (exp > 0 && Date.now() > exp) {
+      result = { ok: false, error: 'Stale action request expired' };
+    } else if (payload.body?.ts && Math.abs(Date.now() - Number(payload.body.ts)) > ACTION_MAX_AGE_MS && exp === 0) {
+      result = { ok: false, error: 'Action outside replay window' };
+    } else if (action && Object.prototype.hasOwnProperty.call(ACTION_REGISTRY, action)) {
+      const entry = ACTION_REGISTRY[action];
+      if (!CONFIG.capabilities[entry.cap]) {
+        result = { ok: false, error: `Capability "${entry.cap}" disabled on desktop host` };
+      } else {
+        try {
+          const validArgs = validateArgs(entry.schema, rawArgs);
+          result = await entry.run(validArgs);
+        } catch (err) {
+          result = { ok: false, error: err.message || String(err) };
+        }
+      }
+    }
+
+    sendToPeer(envelope.from, { t: 'action.result', rid, body: result }, { cls: 'interactive', ttlS: 60 });
+  }
+}
+
+// ==========================================
+// 4. Sleep Watchdog, Event-Driven Watchers & Startup
+// ==========================================
+function handleSystemWakeRecovery(reason) {
+  logger.info('Power', `Handling wake/resume recovery (${reason})`);
+  const nowNs = process.hrtime.bigint();
+  for (const [rid, item] of pendingRequests.entries()) {
+    if (nowNs > item.deadlineNs) {
+      pendingRequests.delete(rid);
+      if (item.timeoutTimer) clearTimeout(item.timeoutTimer);
+      if (item.deliveryTimer) clearTimeout(item.deliveryTimer);
+      item.resolve({ decision: getFailDeferDecision(), reason: 'Approval expired while PC slept' });
+    }
+  }
+  if (relayWs) {
+    try { relayWs.terminate(); } catch {}
+    relayWs = null;
+  }
+  isRelayConnected = false;
+  isPhoneConnected = false;
+  connectToRelay();
+}
+
+function startSleepDriftWatchdog() {
+  let lastWall = Date.now();
+  let lastMono = process.hrtime.bigint();
+  setInterval(() => {
+    const nowWall = Date.now();
+    const nowMono = process.hrtime.bigint();
+    const wallDelta = nowWall - lastWall;
+    const monoDelta = Number((nowMono - lastMono) / 1000000n);
+    lastWall = nowWall;
+    lastMono = nowMono;
+    // If wall clock or tick interval jumped significantly, OS resumed from sleep/Standby
+    if (Math.abs(wallDelta - 5000) > 15000 || Math.abs(monoDelta - 5000) > 15000) {
+      handleSystemWakeRecovery(`clock_jump wall=${wallDelta}ms`);
+    }
+  }, 5000).unref();
+}
+
 function startKeepAlivePing() {
-  if (!CONFIG.relayUrl.includes('.onrender.com')) return;
+  if (process.env.BRIDGE_KEEPALIVE_HEALTHZ !== '1') return;
   const https = require('https');
   const healthUrl = CONFIG.relayUrl
     .replace('wss://', 'https://')
     .replace('ws://', 'http://')
     .replace(/\/v1\/connect.*$/, '/healthz');
 
-  console.log(`[Agent] 💓 Render keep-alive enabled (prevents 15m idle sleep)`);
-
   setInterval(() => {
-    https.get(healthUrl, (res) => {
-      res.resume();
-    }).on('error', () => {});
-  }, 10 * 60 * 1000); // 10 minutes
+    https.get(healthUrl, (res) => res.resume()).on('error', () => {});
+  }, 10 * 60 * 1000);
 }
 
-// Global crash protection
 process.on('unhandledRejection', (reason) => {
-  console.error('[Agent] ⚠️ Caught Unhandled Rejection:', reason?.message || reason);
+  logger.error('Process', `Unhandled Rejection: ${reason?.message || reason}`);
 });
 process.on('uncaughtException', (err) => {
-  console.error('[Agent] ⚠️ Caught Uncaught Exception:', err.message);
+  logger.error('Process', `Fatal Uncaught Exception: ${err.message}`);
+  try {
+    systemController.stopAllStreams();
+    systemController.stopMonitorDaemon();
+    systemController.stopSentryGuard();
+  } catch {}
+  process.exit(1);
 });
 
-// ==========================================
-// 5. Universal Bi-directional Clipboard Sync Watcher
-// ==========================================
-function startClipboardSyncWatcher() {
-  console.log(`[Agent] 📋 Bi-directional Clipboard Sync Watcher active`);
-
-  setInterval(async () => {
-    if (!isRelayConnected || !relayWs || isUpdatingClipboardFromPhone) return;
-    try {
-      const clip = await systemController.getClipboard();
-      if (clip.ok && clip.text && clip.text !== lastSeenClipboard) {
-        lastSeenClipboard = clip.text;
-        // Don't send huge binary data (> 100KB)
-        if (clip.text.length <= 100000) {
-          seqCounter++;
-          const ok = safeRelaySend({
-            v: 1,
-            msg_id: 'clip_' + crypto.randomUUID().substring(0, 8),
-            from: CONFIG.deviceId,
-            to: CONFIG.peerPhoneId,
-            seq: seqCounter,
-            class: 'interactive',
-            ttl_s: 60,
-            payload: {
-              t: 'clipboard.sync',
-              rid: 'clip_' + Date.now(),
-              body: {
-                text: clip.text,
-                source: 'desktop',
-                timestamp: Date.now()
-              }
-            }
-          });
-          if (ok) console.log(`[Agent] 📋 Auto-synced clipboard from PC to phone (${clip.text.length} chars)`);
-        }
-      }
-    } catch {}
-  }, 1200);
+function dispatchClipboardSyncText(text) {
+  if (!CONFIG.capabilities.clipboard_autosync || remoteActionsPaused || isUpdatingClipboardFromPhone) return;
+  const target = getActivePhoneId();
+  if (!target || !isRelayConnected || !isPhoneConnected) return;
+  if (!text || text === lastSeenClipboard || text.length > 100000) return;
+  lastSeenClipboard = text;
+  sendToPeer(target, {
+    t: 'clipboard.sync',
+    rid: 'clip_' + Date.now(),
+    body: { text, source: 'desktop', timestamp: Date.now() }
+  }, { cls: 'interactive', ttlS: 60 });
 }
 
-// Wire Sentry Intruder Alert to Relay
 systemController.setSentryAlertCallback((alertData) => {
-  seqCounter++;
-  if (safeRelaySend({
-    v: 1,
-    msg_id: 'sentry_alert_' + crypto.randomUUID().substring(0, 8),
-    from: CONFIG.deviceId,
-    to: CONFIG.peerPhoneId,
-    seq: seqCounter,
-    class: 'interactive',
-    ttl_s: 120,
-    payload: {
-      t: 'sentry.alert',
-      rid: 'sentry_' + Date.now(),
-      body: alertData
-    }
-  })) {
-    console.log(`[Agent] 🚨 TRESPASSING DETECTED! Sent Sentry Alert with intruder photo to ${CONFIG.peerPhoneId}`);
-  }
+  const target = getActivePhoneId();
+  if (!target || !CONFIG.capabilities.camera) return;
+  sendToPeer(target, {
+    t: 'sentry.alert',
+    rid: 'sentry_' + Date.now(),
+    body: alertData
+  }, { cls: 'interactive', ttlS: 120, push: true });
 });
 
-// Clean up webcam / Sentry worker when agent stops
+systemController.startMonitorDaemon((ev) => {
+  if (!ev || !ev.event) return;
+  if (ev.kind === 'monitor_ready') {
+    logger.info('Monitor', ev.body);
+    return;
+  }
+  if (ev.event === 'clipboard.changed') {
+    dispatchClipboardSyncText(ev.text);
+    return;
+  }
+  if (ev.event === 'laptop.state' && ev.kind === 'awake') {
+    handleSystemWakeRecovery('os_power_resume');
+  }
+  const target = getActivePhoneId();
+  if (!target) return;
+  const isToast = ev.event === 'windows.toast';
+  if (isToast && !CONFIG.capabilities.toast_mirror) return;
+  if (!isToast && !CONFIG.capabilities.notifications) return;
+
+  sendToPeer(target, {
+    t: isToast ? 'laptop.toast' : 'laptop.event',
+    rid: (isToast ? 'toast_' : 'lap_') + Date.now(),
+    body: ev
+  }, { cls: 'interactive', ttlS: isToast ? 90 : 300 });
+});
+
 function cleanupAndExit() {
+  systemController.stopAllStreams();
+  systemController.stopMonitorDaemon();
   systemController.stopSentryGuard();
   process.exit(0);
 }
 process.on('SIGINT', cleanupAndExit);
 process.on('SIGTERM', cleanupAndExit);
-process.on('exit', () => systemController.stopSentryGuard());
+process.on('exit', () => {
+  systemController.stopAllStreams();
+  systemController.stopMonitorDaemon();
+  systemController.stopSentryGuard();
+});
 
-// Start Agent, Keep-Alive & Clipboard Sync
-connectToRelay();
-startKeepAlivePing();
-startClipboardSyncWatcher();
-
+(async function bootstrap() {
+  await cryptoCore.initCrypto();
+  desktopKeys = cryptoCore.ensureDesktopKeys();
+  if (!CONFIG.deviceId) {
+    CONFIG.deviceId = 'dev_laptop_' + desktopKeys.fp.slice(0, 8);
+  }
+  ipcServer.listen(LOCAL_IPC_PORT, '127.0.0.1', () => {
+    logger.info('IPC', `Authenticated Local IPC listening on 127.0.0.1:${LOCAL_IPC_PORT}`);
+  });
+  connectToRelay();
+  startSleepDriftWatchdog();
+  startKeepAlivePing();
+})();

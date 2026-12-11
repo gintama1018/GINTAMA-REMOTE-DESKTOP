@@ -1,44 +1,39 @@
 /**
- * Bridge Launcher: Starts Cloud Relay (if local) and Desktop Agent.
+ * Bridge Launcher: Starts Local Relay (when URL points to loopback) and Desktop Agent.
  */
 
-const fs = require('fs');
-const path = require('path');
+const crypto = require('crypto');
+const { loadRuntimeConfig } = require('./ipc_auth');
 
 console.log('========================================================');
 console.log('   BRIDGE - Remote Antigravity & Laptop Companion       ');
 console.log('========================================================\n');
 
-let fileConfig = {};
-try {
-  const cfgPath = path.join(__dirname, '..', 'bridge.config.json');
-  if (fs.existsSync(cfgPath)) {
-    fileConfig = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-  }
-} catch (e) {}
+const cfg = loadRuntimeConfig();
+let relayUrl = cfg.relayUrl || 'ws://127.0.0.1:8765/v1/connect';
 
-const relayUrl = (process.env.BRIDGE_RELAY_URL || fileConfig.relayUrl || 'ws://127.0.0.1:8765/v1/connect').trim();
-const isLocal = relayUrl.includes('127.0.0.1') || relayUrl.includes('localhost');
+let isLocal = false;
+try {
+  const parsed = new URL(relayUrl.startsWith('http') || relayUrl.startsWith('ws') ? relayUrl : `wss://${relayUrl}`);
+  isLocal = parsed.hostname === '127.0.0.1' || parsed.hostname === 'localhost' || parsed.hostname === '::1';
+} catch {}
+
+if (isLocal && !process.env.BRIDGE_AUTH_TOKEN) {
+  // Supply a strong ephemeral/config token for local relay mode so server never starts open
+  const localSecret = cfg.authToken && cfg.authToken.length >= 16
+    ? cfg.authToken
+    : crypto.randomBytes(32).toString('hex');
+  process.env.BRIDGE_AUTH_TOKEN = localSecret;
+}
 
 if (isLocal) {
   console.log('[1/2] Starting Local Cloud Relay Server...');
   require('../relay/server.js');
 } else {
-  console.log(`[Cloud] Connected to Cloud Relay: ${relayUrl}`);
+  console.log(`[Cloud] Connecting to Cloud Relay: ${relayUrl}`);
 }
 
 setTimeout(() => {
   console.log('\n[2/2] Starting Desktop Agent...');
   require('./agent.js');
-
-  console.log('\n========================================================');
-  console.log('  🟢 BRIDGE IS ACTIVE & RUNNING!                         ');
-  console.log('  - Local IPC: 127.0.0.1:48484 (For Antigravity)         ');
-  console.log(`  - Relay URL: ${relayUrl}                              `);
-  console.log('                                                        ');
-  console.log('  Open Bridge Remote on your Android phone.             ');
-  console.log('  In Settings tab, verify Relay Host is set.            ');
-  console.log('========================================================\n');
-  console.log('Listening for mobile connection and agent requests...\n');
 }, isLocal ? 1000 : 200);
-

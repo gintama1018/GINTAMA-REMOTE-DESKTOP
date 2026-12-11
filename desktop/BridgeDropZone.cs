@@ -60,9 +60,23 @@ namespace BridgeRemote
             CheckPhoneStatus();
         }
 
+        private static string ReadIpcToken()
+        {
+            try
+            {
+                string envTok = Environment.GetEnvironmentVariable("BRIDGE_IPC_TOKEN");
+                if (!string.IsNullOrEmpty(envTok)) return envTok.Trim();
+                string localApp = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+                string tokPath = Path.Combine(Path.Combine(localApp, "Bridge"), "ipc.token");
+                if (File.Exists(tokPath)) return File.ReadAllText(tokPath, Encoding.UTF8).Trim();
+            }
+            catch {}
+            return "";
+        }
+
         private void InitializeComponent()
         {
-            this.Text = "Bridge Remote - POCO M6 Pro 5G Drop Zone";
+            this.Text = "Bridge Remote - Phone Drop Zone";
             this.FormBorderStyle = FormBorderStyle.None;
             this.StartPosition = FormStartPosition.Manual;
             this.Size = new Size(330, 200);
@@ -86,7 +100,7 @@ namespace BridgeRemote
 
             // Phone Icon & Title
             titleLabel = new Label();
-            titleLabel.Text = "📱 POCO M6 Pro 5G";
+            titleLabel.Text = "📱 Bridge Drop Zone";
             titleLabel.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
             titleLabel.ForeColor = Color.White;
             titleLabel.AutoSize = true;
@@ -170,7 +184,7 @@ namespace BridgeRemote
             dropTargetPanel.Controls.Add(dropMainLabel);
 
             dropSubLabel = new Label();
-            dropSubLabel.Text = "Instant transfer to POCO M6 Pro 5G";
+            dropSubLabel.Text = "Instant transfer to Paired Phone";
             dropSubLabel.Font = new Font("Segoe UI", 8.0f);
             dropSubLabel.ForeColor = colTextMuted;
             dropSubLabel.TextAlign = ContentAlignment.MiddleCenter;
@@ -209,7 +223,7 @@ namespace BridgeRemote
             trayMenu.Items.Add("Exit", null, (s, e) => Application.Exit());
 
             trayIcon = new NotifyIcon();
-            trayIcon.Text = "Bridge Remote - POCO M6 Pro 5G";
+            trayIcon.Text = "Bridge Remote - Paired Phone";
             trayIcon.Icon = SystemIcons.Application;
             trayIcon.ContextMenuStrip = trayMenu;
             trayIcon.Visible = true;
@@ -317,7 +331,7 @@ namespace BridgeRemote
         {
             using (OpenFileDialog ofd = new OpenFileDialog())
             {
-                ofd.Title = "Select File(s) to Send to POCO M6 Pro 5G";
+                ofd.Title = "Select File(s) to Send to Paired Phone";
                 ofd.Filter = "All Files (*.*)|*.*";
                 ofd.Multiselect = true;
                 if (ofd.ShowDialog() == DialogResult.OK && ofd.FileNames.Length > 0)
@@ -393,6 +407,11 @@ namespace BridgeRemote
                         request.Method = "POST";
                         request.ContentType = "application/json";
                         request.Timeout = 120000;
+                        string ipcToken = ReadIpcToken();
+                        if (!string.IsNullOrEmpty(ipcToken))
+                        {
+                            request.Headers.Add("X-Bridge-IPC-Token", ipcToken);
+                        }
 
                         string json = "{\"filePath\":\"" + EscapeJson(filePath) + "\"}";
                         byte[] data = Encoding.UTF8.GetBytes(json);
@@ -453,7 +472,7 @@ namespace BridgeRemote
                             dropIconLabel.Text = "✅";
                             dropMainLabel.Text = filePaths.Length > 1
                                 ? "Sent " + successCount + " files to Phone!"
-                                : "Sent to POCO M6 Pro 5G!";
+                                : "Sent to Paired Phone!";
                             dropMainLabel.ForeColor = colGreen;
                             dropSubLabel.Text = filePaths.Length > 1
                                 ? "All files delivered"
@@ -485,7 +504,7 @@ namespace BridgeRemote
                                 dropIconLabel.Text = "⚡";
                                 dropMainLabel.Text = "Drag & Drop Files Here";
                                 dropMainLabel.ForeColor = Color.White;
-                                dropSubLabel.Text = "Instant transfer to POCO M6 Pro 5G";
+                                dropSubLabel.Text = "Instant transfer to Paired Phone";
                             }
                         };
                         resetTimer.Start();
@@ -503,6 +522,11 @@ namespace BridgeRemote
                 {
                     HttpWebRequest request = (HttpWebRequest)WebRequest.Create("http://127.0.0.1:48484/status");
                     request.Timeout = 2000;
+                    string ipcToken = ReadIpcToken();
+                    if (!string.IsNullOrEmpty(ipcToken))
+                    {
+                        request.Headers.Add("X-Bridge-IPC-Token", ipcToken);
+                    }
                     using (HttpWebResponse response = (HttpWebResponse)request.GetResponse())
                     using (StreamReader reader = new StreamReader(response.GetResponseStream()))
                     {

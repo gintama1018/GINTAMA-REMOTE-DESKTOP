@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Deny all cleartext traffic by default (enforces HTTPS/WSS to relay) -->
+    <base-config cleartextTrafficPermitted="false" />
+    <!-- Allow cleartext ONLY on local loopback for LocalMjpegServer <img> stream -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">localhost</domain>
+    </domain-config>
+</network-security-config>

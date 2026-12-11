@@ -1,0 +1,22 @@
+{
+  "relayUrl": "wss://your-relay-host.example.com",
+  "authToken": "REPLACE_WITH_64_CHAR_BRIDGE_AUTH_TOKEN",
+  "deviceId": "dev_laptop_replace_me",
+  "peerPhoneId": "dev_phone_replace_me",
+  "failMode": "ask",
+  "capabilities": {
+    "approvals": true,
+    "lock": true,
+    "system_stats": true,
+    "notifications": true,
+    "screenshot": false,
+    "stream_screen": false,
+    "camera": false,
+    "clipboard": false,
+    "clipboard_autosync": false,
+    "files": false,
+    "process_control": false,
+    "display_audio": false,
+    "toast_mirror": false
+  }
+}

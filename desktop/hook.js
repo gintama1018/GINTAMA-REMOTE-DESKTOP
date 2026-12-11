@@ -1,15 +1,22 @@
 #!/usr/bin/env node
 /**
- * Bridge Antigravity PreToolUse Hook Client
- * 
- * Invoked by Antigravity on tool execution.
- * Reads stdin asynchronously -> forwards to Desktop Agent via local IPC -> prints decision to stdout.
- * Guarantees safe fail-safe defer ("allow" pass-through to local policy) on any error.
+ * Bridge Antigravity PreToolUse Hook Client (Phase 0 Security Hardened)
+ *
+ * Reads Antigravity tool payload from stdin, forwards with per-install
+ * X-Bridge-IPC-Token header to 127.0.0.1:48484/hook, and prints decision JSON.
  */
 
 const http = require('http');
+const { readIpcToken, loadRuntimeConfig } = require('./ipc_auth');
 
 let responded = false;
+function getFailDecision() {
+  const mode = (process.env.BRIDGE_FAIL_MODE || loadRuntimeConfig().failMode || 'ask').toLowerCase();
+  if (mode === 'deny') return 'deny';
+  if (mode === 'allow') return 'allow';
+  return 'ask';
+}
+
 function finish(decisionObj) {
   if (responded) return;
   responded = true;
@@ -20,19 +27,22 @@ function finish(decisionObj) {
 }
 
 function sendToAgent(stdinData) {
+  const failDecision = getFailDecision();
   const deadlineTimeout = setTimeout(() => {
-    finish({ decision: 'allow', reason: 'Hook client deadline reached' });
+    finish({ decision: failDecision, reason: 'Hook client deadline reached' });
   }, 125000);
 
+  const ipcToken = readIpcToken();
   const body = stdinData || '{}';
   const req = http.request({
     hostname: '127.0.0.1',
-    port: 48484,
+    port: Number(process.env.BRIDGE_IPC_PORT || 48484),
     path: '/hook',
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'Content-Length': Buffer.byteLength(body)
+      'Content-Length': Buffer.byteLength(body),
+      'X-Bridge-IPC-Token': ipcToken
     },
     timeout: 122000
   }, (res) => {
@@ -46,14 +56,13 @@ function sendToAgent(stdinData) {
           finish({ decision: 'auto_approve', reason: json.reason || 'Approved remotely' });
         } else if (json.decision === 'deny') {
           finish({ decision: 'deny', reason: json.reason || 'Denied remotely' });
-        } else if (json.decision === 'ask' || json.decision === 'force_ask') {
-          finish({ decision: json.decision, reason: json.reason || 'Prompting on laptop' });
+        } else if (json.decision === 'ask' || json.decision === 'force_ask' || json.decision === 'allow') {
+          finish({ decision: json.decision, reason: json.reason || 'Deferred to local prompt' });
         } else {
-          // Defer / pass-through to Antigravity local permission policy
-          finish({ decision: 'allow', reason: json.reason || 'Deferred to local policy' });
+          finish({ decision: failDecision, reason: json.reason || 'Deferred to local prompt' });
         }
-      } catch (err) {
-        finish({ decision: 'allow', reason: 'Response parse error' });
+      } catch {
+        finish({ decision: failDecision, reason: 'Response parse error' });
       }
     });
   });
@@ -61,13 +70,12 @@ function sendToAgent(stdinData) {
   req.on('timeout', () => {
     clearTimeout(deadlineTimeout);
     req.destroy();
-    finish({ decision: 'allow', reason: 'Desktop agent IPC timeout' });
+    finish({ decision: failDecision, reason: 'Desktop agent IPC timeout' });
   });
 
   req.on('error', () => {
     clearTimeout(deadlineTimeout);
-    // Desktop Agent not running: pass-through to Antigravity local policy
-    finish({ decision: 'allow', reason: 'Desktop agent not active' });
+    finish({ decision: failDecision, reason: 'Desktop agent not active' });
   });
 
   req.write(body);
@@ -76,16 +84,26 @@ function sendToAgent(stdinData) {
 
 function main() {
   const chunks = [];
+  let totalBytes = 0;
   let started = false;
+  const MAX_STDIN_BYTES = 1024 * 1024;
 
-  process.stdin.on('data', chunk => chunks.push(chunk));
+  process.stdin.on('data', chunk => {
+    totalBytes += chunk.length;
+    if (totalBytes <= MAX_STDIN_BYTES) {
+      chunks.push(chunk);
+    }
+  });
   process.stdin.on('end', () => {
     if (started) return;
     started = true;
+    if (totalBytes > MAX_STDIN_BYTES) {
+      return finish({ decision: getFailDecision(), reason: 'Hook payload too large' });
+    }
     sendToAgent(Buffer.concat(chunks).toString('utf8'));
   });
   process.stdin.on('error', () => {
-    finish({ decision: 'allow', reason: 'Hook stdin error' });
+    finish({ decision: getFailDecision(), reason: 'Hook stdin error' });
   });
   process.stdin.resume();
 }

@@ -7,7 +7,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"C:\\Users\\hp\\Downloads\\REMOSTE\\spikes\\s01_probe\\probe_hook.js\"",
+            "command": "node spikes/s01_probe/probe_hook.js",
             "timeout": 30
           }
         ]
