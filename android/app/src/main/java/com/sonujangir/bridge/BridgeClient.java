@@ -58,6 +58,9 @@ public class BridgeClient {
         void onPairingBound(String desktopId, String desktopName, String desktopPubPem);
         void onPairingError(String errorMessage);
         void onPairingRevoked(String peerId);
+        void onCapabilitiesUpdated(JSONObject capabilitiesJson);
+        void onAuditData(JSONObject auditData);
+        void onPolicyData(JSONObject policyData);
     }
 
     public static class PairingSession {
@@ -96,6 +99,7 @@ public class BridgeClient {
     private final AtomicLong seqCounter;
     private volatile PairingSession activePairing = null;
     private final List<Long> aeadFailuresWindow = new ArrayList<>();
+    private volatile JSONObject latestCapabilities = new JSONObject();
 
     private final Runnable reconnectRunnable = new Runnable() {
         @Override
@@ -900,6 +904,13 @@ public class BridgeClient {
                 if (body != null) {
                     mainHandler.post(() -> listener.onWindowsToast(body));
                 }
+            } else if ("capabilities.sync".equals(type)) {
+                JSONObject body = payload.optJSONObject("body");
+                JSONObject caps = body != null ? body.optJSONObject("capabilities") : null;
+                if (caps != null) {
+                    latestCapabilities = caps;
+                    mainHandler.post(() -> listener.onCapabilitiesUpdated(caps));
+                }
             } else if ("action.result".equals(type)) {
                 JSONObject body = payload.optJSONObject("body");
                 if (body != null) {
@@ -957,6 +968,22 @@ public class BridgeClient {
                         mainHandler.post(() -> {
                             listener.onSystemStatsReceived(sb.toString());
                             listener.onSystemStatsData(s);
+                            JSONObject caps = s.optJSONObject("capabilities");
+                            if (caps != null) {
+                                latestCapabilities = caps;
+                                listener.onCapabilitiesUpdated(caps);
+                            }
+                        });
+                    } else if (body.has("audit")) {
+                        mainHandler.post(() -> listener.onAuditData(body));
+                    } else if (body.has("policy")) {
+                        JSONObject caps = body.optJSONObject("capabilities");
+                        mainHandler.post(() -> {
+                            if (caps != null) {
+                                latestCapabilities = caps;
+                                listener.onCapabilitiesUpdated(caps);
+                            }
+                            listener.onPolicyData(body);
                         });
                     } else if (body.has("volumePct")) {
                         JSONObject wrap = new JSONObject();
@@ -1047,7 +1074,15 @@ public class BridgeClient {
         } catch (Exception ignored) {}
     }
 
+    public JSONObject getLatestCapabilities() {
+        return latestCapabilities;
+    }
+
     public boolean sendSignedDecision(String rid, String decision, String digest, long expMs, String sigB64) {
+        return sendSignedDecision(rid, decision, digest, expMs, sigB64, null);
+    }
+
+    public boolean sendSignedDecision(String rid, String decision, String digest, long expMs, String sigB64, JSONObject grantSpec) {
         if ("allow".equals(decision) && (sigB64 == null || sigB64.isEmpty() || digest == null || digest.isEmpty())) {
             mainHandler.post(() -> listener.onActionError("Unsigned Allow blocked by cryptographic policy"));
             return false;
@@ -1059,15 +1094,26 @@ public class BridgeClient {
         }
 
         outbox.enqueue(rid, targetDesktop, decision, digest, expMs, sigB64);
-        return transmitDecisionEntry(rid, targetDesktop, decision, digest, expMs, sigB64);
+        return transmitDecisionEntry(rid, targetDesktop, decision, digest, expMs, sigB64, grantSpec, "");
     }
 
     public boolean sendDecision(String rid, String decision) {
+        return sendDecisionWithDenyRule(rid, decision, "");
+    }
+
+    public boolean sendDecisionWithDenyRule(String rid, String decision, String denyPattern) {
         if (!"deny".equals(decision)) {
             mainHandler.post(() -> listener.onActionError("Allow requires fresh Biometric CryptoObject signature"));
             return false;
         }
-        return sendSignedDecision(rid, "deny", "", System.currentTimeMillis() + 120000L, "");
+        String targetDesktop = peerDesktopId;
+        if (targetDesktop == null || targetDesktop.isEmpty()) {
+            mainHandler.post(() -> listener.onActionError("No paired desktop bound"));
+            return false;
+        }
+        long expMs = System.currentTimeMillis() + 120000L;
+        outbox.enqueue(rid, targetDesktop, "deny", "", expMs, "");
+        return transmitDecisionEntry(rid, targetDesktop, "deny", "", expMs, "", null, denyPattern != null ? denyPattern : "");
     }
 
     private boolean transmitDecisionEntry(
@@ -1076,7 +1122,9 @@ public class BridgeClient {
             String decision,
             String digest,
             long expMs,
-            String sigB64) {
+            String sigB64,
+            JSONObject grantSpec,
+            String denyPattern) {
         try {
             JSONObject payload = new JSONObject();
             payload.put("t", "approval.decision");
@@ -1087,6 +1135,13 @@ public class BridgeClient {
             body.put("digest", digest != null ? digest : "");
             body.put("exp", expMs);
             body.put("sig", sigB64 != null ? sigB64 : "");
+            if ("allow".equals(decision) && grantSpec != null) {
+                body.put("grant", grantSpec);
+            }
+            if ("deny".equals(decision) && denyPattern != null && !denyPattern.trim().isEmpty()) {
+                body.put("createDenyRule", true);
+                body.put("denyPattern", denyPattern.trim());
+            }
             body.put("ts", System.currentTimeMillis());
             payload.put("body", body);
 
@@ -1101,7 +1156,7 @@ public class BridgeClient {
         if (!isRelayConnected || webSocket == null) return;
         List<BridgeOutbox.OutboxEntry> pending = outbox.getPendingUnexpired();
         for (BridgeOutbox.OutboxEntry e : pending) {
-            transmitDecisionEntry(e.rid, e.peerDesktopId, e.decision, e.digest, e.expMs, e.sigB64);
+            transmitDecisionEntry(e.rid, e.peerDesktopId, e.decision, e.digest, e.expMs, e.sigB64, null, "");
         }
     }
 
@@ -1250,6 +1305,45 @@ public class BridgeClient {
 
     public void checkSentryStatus() {
         requestAction("sentry_status", new JSONObject());
+    }
+
+    public void fetchAuditLog(int limit, String filter) {
+        try {
+            JSONObject args = new JSONObject();
+            args.put("limit", limit);
+            args.put("filter", filter != null ? filter : "");
+            requestAction("get_audit_log", args);
+        } catch (Exception ignored) {}
+    }
+
+    public void fetchPolicyState() {
+        requestAction("get_policy", new JSONObject());
+    }
+
+    public void addDenyRule(String pattern, String matchType, String note) {
+        try {
+            JSONObject args = new JSONObject();
+            args.put("pattern", pattern != null ? pattern : "");
+            args.put("matchType", matchType != null ? matchType : "prefix");
+            args.put("note", note != null ? note : "");
+            requestAction("add_deny_rule", args);
+        } catch (Exception ignored) {}
+    }
+
+    public void removeDenyRule(String id) {
+        try {
+            JSONObject args = new JSONObject();
+            args.put("id", id != null ? id : "");
+            requestAction("remove_deny_rule", args);
+        } catch (Exception ignored) {}
+    }
+
+    public void revokeGrant(String id) {
+        try {
+            JSONObject args = new JSONObject();
+            args.put("id", id != null ? id : "");
+            requestAction("revoke_grant", args);
+        } catch (Exception ignored) {}
     }
 
     private boolean sendStreamSignal(String payloadType, String stream, int fps, int maxWidth, int quality) {

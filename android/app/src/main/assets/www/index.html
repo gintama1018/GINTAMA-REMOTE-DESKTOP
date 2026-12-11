@@ -58,6 +58,13 @@
     .tab-content { display: none; }
     .tab-content.active { display: block; animation: fadeIn 0.25s ease-out; }
     @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+    .risk-badge-high { background: rgba(186, 26, 26, 0.14); color: #ba1a1a; border: 1px solid rgba(186, 26, 26, 0.35); }
+    .risk-badge-medium { background: rgba(217, 119, 6, 0.14); color: #b45309; border: 1px solid rgba(217, 119, 6, 0.35); }
+    .risk-badge-low { background: rgba(22, 163, 74, 0.14); color: #15803d; border: 1px solid rgba(22, 163, 74, 0.35); }
+    .risk-mark { background: rgba(186, 26, 26, 0.2); color: #991b1b; padding: 1px 4px; border-radius: 4px; font-weight: 700; }
+    .risk-chip { background: rgba(120, 112, 106, 0.12); color: #52473f; border: 1px solid rgba(120, 112, 106, 0.25); padding: 2px 8px; border-radius: 9999px; font-size: 10px; font-weight: 600; }
+    .cap-pill-off { background: rgba(217, 119, 6, 0.16); color: #b45309; border: 1px solid rgba(217, 119, 6, 0.32); padding: 2px 8px; border-radius: 9999px; font-size: 10px; font-weight: 700; }
+    .cap-disabled-banner { background: rgba(217, 119, 6, 0.10); color: #92400e; border: 1px solid rgba(217, 119, 6, 0.35); border-radius: 16px; padding: 12px 14px; font-size: 11px; line-height: 1.5; }
   </style>
 </head>
 <body class="bg-surface font-body flex flex-col min-h-screen text-on-surface antialiased">
@@ -161,6 +168,7 @@
             <span id="card-agent-badge">Google Antigravity</span>
           </div>
           <div class="flex items-center gap-1.5">
+            <span id="card-risk-pill" class="hidden px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider">LOW RISK</span>
             <button type="button" id="queue-cycle-btn" onclick="cycleApprovalQueue()" class="hidden px-2.5 py-1 rounded-full bg-primary/15 text-primary text-[10px] font-mono font-bold hover:bg-primary/25 transition-colors">
               1 of 1
             </button>
@@ -173,14 +181,28 @@
         <h1 class="font-headline text-3xl text-on-surface font-normal tracking-tight mb-2" id="card-title">
           Terminal Command
         </h1>
-        <p class="font-body text-xs text-on-surface-variant mb-5 leading-relaxed max-w-xs" id="card-subtitle">
+        <p class="font-body text-xs text-on-surface-variant mb-4 leading-relaxed max-w-xs" id="card-subtitle">
           Agent requested permission to execute shell command on laptop.
         </p>
 
         <!-- Monospace Command Preview Box -->
-        <div class="w-full bg-surface-container-low rounded-xl px-4 py-3 mb-4 flex items-center justify-between font-mono text-xs text-on-surface border border-outline-variant/40">
+        <div class="w-full bg-surface-container-low rounded-xl px-4 py-3 mb-2.5 flex items-center justify-between font-mono text-xs text-on-surface border border-outline-variant/40">
           <span class="truncate text-left text-on-surface pr-2 font-mono font-medium" id="card-command-text">git status</span>
           <span class="text-[10px] text-primary font-semibold tracking-wider uppercase bg-primary-fixed px-2 py-0.5 rounded flex-shrink-0" id="card-tag">Tool</span>
+        </div>
+
+        <!-- Risk Reasons / Blast Signals -->
+        <div id="card-risk-reasons" class="hidden w-full flex-wrap justify-center gap-1.5 mb-2.5"></div>
+
+        <!-- Time-Boxed Grant Selector (Hidden automatically on HIGH risk or outside workspace) -->
+        <div id="grant-option-bar" class="hidden w-full bg-surface-container-low rounded-xl px-3 py-2 mb-2 border border-outline-variant/30 flex items-center justify-between gap-2 text-left">
+          <div class="min-w-0">
+            <span class="text-[10px] font-bold uppercase tracking-wider text-primary block">Time-Boxed Scoped Trust</span>
+            <span class="text-[11px] font-mono text-on-surface truncate block" id="grant-prefix-label">Once only</span>
+          </div>
+          <button type="button" id="grant-toggle-btn" onclick="toggleApprovalGrant()" class="shrink-0 px-3 py-1 rounded-full bg-surface-container text-on-surface text-[11px] font-semibold border border-outline-variant/40 transition-colors">
+            10m Grant: OFF
+          </button>
         </div>
 
         <!-- Progressive Disclosure Trigger -->
@@ -240,6 +262,10 @@
             Decline
           </button>
         </div>
+        <label id="deny-rule-opt-row" class="hidden items-center justify-center gap-2 mt-2.5 text-[11px] text-on-surface-variant cursor-pointer select-none">
+          <input type="checkbox" id="block-on-deny-checkbox" class="accent-primary"/>
+          <span>Always auto-deny matching prefix on Decline</span>
+        </label>
 
         <!-- Discreet Trust Badge -->
         <div class="flex items-center gap-1.5 mt-5 text-[11px] font-body text-on-surface-variant opacity-80 select-none">
@@ -413,9 +439,12 @@
                 <p class="font-label text-[11px] text-secondary">Anti-Trespass Proximity Auto-Lock</p>
               </div>
             </div>
-            <div class="flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-semibold transition-colors" id="sentry-status-badge" style="background: rgba(120, 112, 106, 0.15); color: #78706a;">
-              <span class="w-1.5 h-1.5 rounded-full bg-secondary" id="sentry-dot"></span>
-              <span id="sentry-badge-text">DISARMED</span>
+            <div class="flex items-center gap-1.5">
+              <span id="cap-pill-camera" class="hidden cap-pill-off">Disabled on PC</span>
+              <div class="flex items-center gap-1.5 px-3 py-1 rounded-full text-[10px] font-semibold transition-colors" id="sentry-status-badge" style="background: rgba(120, 112, 106, 0.15); color: #78706a;">
+                <span class="w-1.5 h-1.5 rounded-full bg-secondary" id="sentry-dot"></span>
+                <span id="sentry-badge-text">DISARMED</span>
+              </div>
             </div>
           </div>
 
@@ -522,9 +551,12 @@
               <span class="material-symbols-outlined text-primary text-[18px]">content_paste</span>
               <h3 class="font-headline text-base font-semibold text-on-surface">Universal Clipboard Sync</h3>
             </div>
-            <div class="flex items-center gap-1.5 bg-surface-container-high px-2.5 py-0.5 rounded-full border border-outline-variant/30">
-              <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
-              <span class="font-label text-[10px] text-on-surface-variant font-semibold">Manual / Opt-In</span>
+            <div class="flex items-center gap-1.5">
+              <span id="cap-pill-clipboard" class="hidden cap-pill-off">Disabled on PC</span>
+              <div class="flex items-center gap-1.5 bg-surface-container-high px-2.5 py-0.5 rounded-full border border-outline-variant/30">
+                <span class="w-1.5 h-1.5 rounded-full bg-secondary"></span>
+                <span class="font-label text-[10px] text-on-surface-variant font-semibold">Manual / Opt-In</span>
+              </div>
             </div>
           </div>
 
@@ -582,7 +614,10 @@
               <span class="material-symbols-outlined text-primary text-[18px]">folder_shared</span>
               <h3 class="font-headline text-base font-semibold text-on-surface">Lightning File Transfer</h3>
             </div>
-            <span class="font-label text-[10px] text-secondary bg-surface-container-high px-2.5 py-0.5 rounded-full font-mono">Direct · PC Downloads</span>
+            <div class="flex items-center gap-1.5">
+              <span id="cap-pill-files" class="hidden cap-pill-off">Disabled on PC</span>
+              <span class="font-label text-[10px] text-secondary bg-surface-container-high px-2.5 py-0.5 rounded-full font-mono">Direct · PC Downloads</span>
+            </div>
           </div>
 
           <!-- Drag & Drop Zone -->
@@ -637,7 +672,10 @@
               <span class="material-symbols-outlined text-primary text-[18px]">visibility</span>
               <h3 class="font-headline text-base font-semibold text-on-surface">Live Desktop Display</h3>
             </div>
-            <span class="font-label text-[11px] text-secondary" id="snapshot-age">Tap to capture</span>
+            <div class="flex items-center gap-1.5">
+              <span id="cap-pill-screen" class="hidden cap-pill-off">Disabled on PC</span>
+              <span class="font-label text-[11px] text-secondary" id="snapshot-age">Tap to capture</span>
+            </div>
           </div>
 
           <!-- Snapshot Preview Container -->
@@ -695,6 +733,12 @@
             <span class="material-symbols-outlined text-[14px]">refresh</span>
             <span>Reload</span>
           </button>
+        </div>
+
+        <!-- Apps Disabled Capability Banner -->
+        <div id="apps-disabled-banner" class="hidden cap-disabled-banner">
+          <div class="font-bold text-xs mb-0.5">Process Control Disabled on Desktop Host</div>
+          <div><code class="font-mono">process_control</code> is turned off by default on your PC. Right-click <b>BridgeTray</b> -> <b>Capabilities Policy...</b> on Windows to enable Running Apps &amp; Process Control live.</div>
         </div>
 
         <!-- Search Bar -->
@@ -950,11 +994,11 @@
 
         <!-- Code Diff Container -->
         <div class="rounded-2xl bg-surface-container-lowest p-4 shadow-sm border border-outline-variant/30 flex flex-col gap-2">
-          <span class="text-[11px] font-semibold text-on-surface-variant uppercase tracking-wider">Command Execution Diff</span>
-          <pre class="bg-surface-container-low p-3.5 rounded-xl font-mono text-[11px] overflow-x-auto leading-relaxed border border-outline-variant/30 text-on-surface"><code><span class="text-[#2e7d32]">+ toolCall: run_command</span>
-<span class="text-[#2e7d32]">+ args: { CommandLine: "echo test" }</span>
-<span class="text-[#c0392b]">- bypassSandbox: false</span>
-<span class="text-on-surface-variant">  cwd: ~/workspace</span></code></pre>
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold text-on-surface-variant uppercase tracking-wider">Command Execution Blast Radius</span>
+            <span id="inspect-risk-badge" class="risk-badge-low px-2 py-0.5 rounded-full text-[10px] font-bold uppercase">LOW</span>
+          </div>
+          <pre id="inspect-blast-pre" class="bg-surface-container-low p-3.5 rounded-xl font-mono text-[11px] overflow-x-auto leading-relaxed border border-outline-variant/30 text-on-surface"><code>Waiting for active command request...</code></pre>
         </div>
       </div>
     </div>
@@ -1092,6 +1136,46 @@
           </div>
         </div>
 
+        <!-- Policy Engine: Active Scoped Grants & Auto-Deny Rules -->
+        <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 border border-outline-variant/30 flex flex-col gap-3.5">
+          <div class="flex items-center justify-between">
+            <div>
+              <span class="text-[11px] font-semibold tracking-wider uppercase text-primary">Policy &amp; Audit Trail (Phase 3)</span>
+              <h3 class="text-sm font-semibold text-on-surface mt-0.5">Scoped Grants &amp; Deny Rules</h3>
+            </div>
+            <button type="button" onclick="refreshPolicyAndAuditUi()" class="px-3 py-1.5 rounded-full bg-surface-container text-on-surface text-[11px] font-semibold hover:bg-primary hover:text-on-primary transition-colors">Sync</button>
+          </div>
+
+          <div class="flex flex-col gap-1.5">
+            <span class="text-[11px] font-semibold text-on-surface-variant">Active Time-Boxed Grants</span>
+            <div id="active-grants-list" class="flex flex-col gap-1.5 text-[11px] text-on-surface-variant">
+              <div class="px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20">No active temporary grants.</div>
+            </div>
+          </div>
+
+          <div class="flex flex-col gap-1.5 pt-1 border-t border-outline-variant/20">
+            <span class="text-[11px] font-semibold text-on-surface-variant">Auto-Deny Prefix Rules</span>
+            <div class="flex items-center gap-2">
+              <input id="deny-rule-input" type="text" spellcheck="false" placeholder="e.g. npm publish or rm -rf" class="flex-1 bg-surface-container-low rounded-xl px-3 py-2 text-[11px] font-mono text-on-surface border border-outline-variant/30 focus:outline-none"/>
+              <button type="button" onclick="addDenyRuleUi()" class="px-3 py-2 rounded-xl bg-error-container text-error text-[11px] font-semibold">Block</button>
+            </div>
+            <div id="deny-rules-list" class="flex flex-col gap-1.5 text-[11px] text-on-surface-variant">
+              <div class="px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20">No custom deny rules.</div>
+            </div>
+          </div>
+
+          <div class="flex flex-col gap-2 pt-2 border-t border-outline-variant/20">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-[11px] font-semibold text-on-surface-variant">Tamper-Evident Audit Log</span>
+              <span id="audit-chain-badge" class="risk-badge-low px-2 py-0.5 rounded-full text-[10px] font-bold">Checking...</span>
+            </div>
+            <input id="audit-search-input" type="text" oninput="refreshAuditOnlyUi()" placeholder="Filter audit log (command, outcome, risk)..." class="w-full bg-surface-container-low rounded-xl px-3 py-2 text-[11px] font-mono text-on-surface border border-outline-variant/30 focus:outline-none"/>
+            <div id="audit-log-list" class="flex flex-col gap-1.5 max-h-64 overflow-y-auto text-[11px]">
+              <div class="px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20 text-on-surface-variant">Tap Sync above to pull verified audit chain from PC.</div>
+            </div>
+          </div>
+        </div>
+
         <!-- Cryptographic Protocol Status -->
         <div class="rounded-3xl bg-surface-container-lowest shadow-sm p-5 border border-outline-variant/30 flex flex-col gap-2">
           <span class="text-[11px] font-semibold tracking-wider uppercase text-on-surface-variant">End-to-End Trust Core (Phase 2)</span>
@@ -1166,6 +1250,10 @@
     let currentRid = 'demo_01';
     let rawApps = [];
     let currentFilter = 'all';
+    let selectedGrantMinutes = 0;
+    let currentRiskData = null;
+    let latestDesktopCaps = {};
+    let latestAuditItems = [];
 
     window.addEventListener('DOMContentLoaded', () => {
       setTimeout(() => {
@@ -1223,9 +1311,14 @@
       });
 
       if (tabId === 'apps') {
-        fetchActiveApps();
+        applyCapabilitiesUi(latestDesktopCaps);
+        if (latestDesktopCaps.process_control !== false) {
+          fetchActiveApps();
+        }
       } else if (tabId === 'controls') {
         refreshSystemStats();
+      } else if (tabId === 'settings') {
+        refreshPolicyAndAuditUi();
       }
     }
 
@@ -1489,7 +1582,9 @@
         thumbIcon.textContent = 'fingerprint';
 
         if (window.Android && window.Android.vibrate) window.Android.vibrate(60);
-        if (window.Android && window.Android.sendDecision) {
+        if (window.Android && window.Android.sendDecisionWithOptions) {
+          window.Android.sendDecisionWithOptions(currentRid, 'allow', selectedGrantMinutes || 0, '');
+        } else if (window.Android && window.Android.sendDecision) {
           window.Android.sendDecision(currentRid, 'allow');
         }
       }
@@ -1554,10 +1649,16 @@
         prompt.classList.add('text-error');
         thumb.style.transform = 'translateX(0px)';
         fill.style.width = '0px';
-        if (window.Android && window.Android.sendDecision) {
+        const chk = document.getElementById('block-on-deny-checkbox');
+        const denyPat = (chk && chk.checked && currentRiskData && currentRiskData.grantPrefix)
+          ? currentRiskData.grantPrefix
+          : '';
+        if (window.Android && window.Android.sendDecisionWithOptions) {
+          window.Android.sendDecisionWithOptions(currentRid, 'deny', 0, denyPat);
+        } else if (window.Android && window.Android.sendDecision) {
           window.Android.sendDecision(currentRid, 'deny');
         }
-        appendTerminal(`> Command ${currentRid} DENIED by handheld.`);
+        appendTerminal(`> Command ${currentRid} DENIED by handheld${denyPat ? ' (+ auto-deny "' + denyPat + '")' : ''}.`);
       });
     }
 
@@ -1759,6 +1860,8 @@
         renderApprovalCard(approvalQueue[approvalQueue.length - 1]);
       } else {
         currentRid = 'demo_01';
+        currentRiskData = null;
+        selectedGrantMinutes = 0;
         currentApprovalDeadlinePerf = 0;
         if (countdownTicker) { clearInterval(countdownTicker); countdownTicker = null; }
         document.getElementById('card-command-text').textContent = 'Waiting for Antigravity request...';
@@ -1767,42 +1870,173 @@
         document.getElementById('card-cwd').textContent = '-';
         const dEl = document.getElementById('card-digest');
         if (dEl) dEl.textContent = '-';
+        const rPill = document.getElementById('card-risk-pill');
+        if (rPill) rPill.classList.add('hidden');
+        const rBox = document.getElementById('card-risk-reasons');
+        if (rBox) { rBox.classList.add('hidden'); rBox.innerHTML = ''; }
+        const gBar = document.getElementById('grant-option-bar');
+        if (gBar) gBar.classList.add('hidden');
+        const denyRow = document.getElementById('deny-rule-opt-row');
+        if (denyRow) denyRow.classList.add('hidden');
         updateApprovalCountdownUi();
         updateQueueBadgeUi();
         if (window.resetSlider) window.resetSlider();
       }
     }
 
-    function cycleApprovalQueue() {
-      if (approvalQueue.length <= 1) return;
-      const idx = approvalQueue.findIndex(x => x.rid === currentRid);
-      const next = approvalQueue[(idx + 1) % approvalQueue.length];
-      renderApprovalCard(next);
+    function renderHighlightedCommand(el, command, highlights) {
+      if (!el) return;
+      el.innerHTML = '';
+      const text = String(command || '');
+      const tokens = Array.isArray(highlights) ? highlights.filter(Boolean) : [];
+      if (tokens.length === 0) {
+        el.textContent = text;
+        return;
+      }
+      const lower = text.toLowerCase();
+      let cursor = 0;
+      while (cursor < text.length) {
+        let bestIdx = -1;
+        let bestLen = 0;
+        for (const t of tokens) {
+          const idx = lower.indexOf(String(t).toLowerCase(), cursor);
+          if (idx !== -1 && (bestIdx === -1 || idx < bestIdx)) {
+            bestIdx = idx;
+            bestLen = String(t).length;
+          }
+        }
+        if (bestIdx === -1 || bestLen <= 0) {
+          el.appendChild(document.createTextNode(text.slice(cursor)));
+          break;
+        }
+        if (bestIdx > cursor) {
+          el.appendChild(document.createTextNode(text.slice(cursor, bestIdx)));
+        }
+        const mk = document.createElement('mark');
+        mk.className = 'risk-mark';
+        mk.textContent = text.slice(bestIdx, bestIdx + bestLen);
+        el.appendChild(mk);
+        cursor = bestIdx + bestLen;
+      }
     }
 
-    function refreshPendingApprovalsQueue() {
-      if (!(window.Android && window.Android.getPendingApprovalsJson)) return;
-      try {
-        const parsed = JSON.parse(window.Android.getPendingApprovalsJson() || '[]');
-        approvalQueue = Array.isArray(parsed) ? parsed.filter(x => (x.remaining_ms || 0) > 0) : [];
-        if (approvalQueue.length > 0) {
-          renderApprovalCard(approvalQueue[approvalQueue.length - 1]);
-        }
-      } catch (e) {}
+    function updateGrantButtonUi() {
+      const btn = document.getElementById('grant-toggle-btn');
+      const lbl = document.getElementById('grant-prefix-label');
+      const prefix = currentRiskData && currentRiskData.grantPrefix ? currentRiskData.grantPrefix : '';
+      if (lbl) {
+        lbl.textContent = selectedGrantMinutes > 0
+          ? `Trust "${prefix}" (${selectedGrantMinutes}m · workspace)`
+          : `Prefix: "${prefix || '-'}" (Once only)`;
+      }
+      if (btn) {
+        btn.textContent = selectedGrantMinutes > 0 ? `10m Grant: ON` : `10m Grant: OFF`;
+        btn.className = selectedGrantMinutes > 0
+          ? 'shrink-0 px-3 py-1 rounded-full bg-primary text-on-primary text-[11px] font-semibold shadow-sm transition-colors'
+          : 'shrink-0 px-3 py-1 rounded-full bg-surface-container text-on-surface text-[11px] font-semibold border border-outline-variant/40 transition-colors';
+      }
+    }
+
+    function toggleApprovalGrant() {
+      if (!currentRiskData || !currentRiskData.grantEligible || currentRiskData.level === 'high') {
+        selectedGrantMinutes = 0;
+        return;
+      }
+      selectedGrantMinutes = selectedGrantMinutes > 0 ? 0 : 10;
+      if (window.Android && window.Android.vibrate) window.Android.vibrate(15);
+      updateGrantButtonUi();
     }
 
     function renderApprovalCard(item) {
       currentRid = item.rid || 'req_01';
+      selectedGrantMinutes = 0;
+      const chk = document.getElementById('block-on-deny-checkbox');
+      if (chk) chk.checked = false;
+
       const remMs = Number(item.remaining_ms || 120000);
       currentApprovalDeadlinePerf = performance.now() + remMs;
       item._deadlinePerf = currentApprovalDeadlinePerf;
 
-      document.getElementById('card-command-text').textContent = item.command || JSON.stringify(item.args || {});
+      const cmdStr = item.command || JSON.stringify(item.args || {});
+      const risk = item.risk || { level: 'low', score: 10, reasons: [], highlights: [], outsideWorkspace: false, grantEligible: false, grantPrefix: '' };
+      currentRiskData = risk;
+
+      renderHighlightedCommand(document.getElementById('card-command-text'), cmdStr, risk.highlights || []);
       document.getElementById('card-agent-badge').textContent = item.tool || 'run_command';
       document.getElementById('card-rid').textContent = currentRid;
       document.getElementById('card-cwd').textContent = item.cwd || item.workspace || 'workspace';
       const dEl = document.getElementById('card-digest');
       if (dEl) dEl.textContent = item.digest || '-';
+
+      const rPill = document.getElementById('card-risk-pill');
+      if (rPill) {
+        rPill.classList.remove('hidden', 'risk-badge-high', 'risk-badge-medium', 'risk-badge-low');
+        const lvl = risk.level || 'low';
+        rPill.classList.add(lvl === 'high' ? 'risk-badge-high' : (lvl === 'medium' ? 'risk-badge-medium' : 'risk-badge-low'));
+        rPill.textContent = lvl === 'high' ? 'HIGH RISK' : (lvl === 'medium' ? 'MEDIUM' : 'LOW RISK');
+      }
+
+      const rBox = document.getElementById('card-risk-reasons');
+      if (rBox) {
+        rBox.innerHTML = '';
+        const reasons = Array.isArray(risk.reasons) ? risk.reasons : [];
+        if (reasons.length > 0) {
+          rBox.classList.remove('hidden');
+          rBox.classList.add('flex');
+          reasons.forEach(reason => {
+            const chip = document.createElement('span');
+            chip.className = 'risk-chip';
+            chip.textContent = reason;
+            rBox.appendChild(chip);
+          });
+        } else {
+          rBox.classList.add('hidden');
+          rBox.classList.remove('flex');
+        }
+      }
+
+      const gBar = document.getElementById('grant-option-bar');
+      if (gBar) {
+        if (risk.grantEligible && risk.level !== 'high' && !risk.outsideWorkspace && risk.grantPrefix) {
+          gBar.classList.remove('hidden');
+          updateGrantButtonUi();
+        } else {
+          gBar.classList.add('hidden');
+        }
+      }
+
+      const denyRow = document.getElementById('deny-rule-opt-row');
+      if (denyRow) {
+        if (risk.grantPrefix) {
+          denyRow.classList.remove('hidden');
+          denyRow.classList.add('flex');
+        } else {
+          denyRow.classList.add('hidden');
+          denyRow.classList.remove('flex');
+        }
+      }
+
+      const inspectBlast = document.getElementById('inspect-blast-pre');
+      const inspectBadge = document.getElementById('inspect-risk-badge');
+      if (inspectBadge) {
+        const lvl = risk.level || 'low';
+        inspectBadge.className = (lvl === 'high' ? 'risk-badge-high' : (lvl === 'medium' ? 'risk-badge-medium' : 'risk-badge-low')) + ' px-2 py-0.5 rounded-full text-[10px] font-bold uppercase';
+        inspectBadge.textContent = `${lvl.toUpperCase()} (${risk.score || 10})`;
+      }
+      if (inspectBlast) {
+        inspectBlast.innerHTML = '';
+        const c = document.createElement('code');
+        c.textContent = [
+          `tool: ${item.tool || 'run_command'}`,
+          `command: ${cmdStr}`,
+          `cwd: ${item.cwd || '-'}`,
+          `workspace: ${item.workspace || '-'}`,
+          `outsideWorkspace: ${Boolean(risk.outsideWorkspace)}`,
+          `riskSignals: ${(risk.reasons || []).join(', ') || 'None'}`,
+          `digest_sha256: ${item.digest || '-'}`
+        ].join('\n');
+        inspectBlast.appendChild(c);
+      }
 
       const inspectData = {
         agent: 'google-antigravity',
@@ -1811,6 +2045,7 @@
         args: item.args || {},
         rid: currentRid,
         cwd: item.cwd || '',
+        risk,
         digest_sha256: item.digest || '',
         checkpoint: 'PreToolUse (cryptographic decision binding)'
       };
@@ -2325,6 +2560,12 @@
       if (camSpin) camSpin.classList.add('hidden');
       const refreshSpin = document.getElementById('refresh-spinner');
       if (refreshSpin) refreshSpin.classList.remove('animate-spin');
+      const m = String(errorMsg || '').match(/Capability\s+"([a-z0-9_]+)"\s+disabled/i);
+      if (m && m[1]) {
+        const updated = Object.assign({}, latestDesktopCaps || {});
+        updated[m[1]] = false;
+        applyCapabilitiesUi(updated);
+      }
       appendTerminal(`> ⚠️ PC Action Error: ${errorMsg}`);
     };
 
@@ -2551,6 +2792,9 @@
 
     window.onSystemStats = function(stats) {
       if (!stats) return;
+      if (stats.capabilities) {
+        applyCapabilitiesUi(stats.capabilities);
+      }
       if (stats.battery) {
         const bText = document.getElementById('ctrl-battery-text');
         if (bText) {
@@ -2813,10 +3057,183 @@
       appendTerminal(`> Pairing revoked (${peer || 'peer'}).`);
     };
 
+    function applyCapabilitiesUi(caps) {
+      if (!caps || typeof caps !== 'object') return;
+      latestDesktopCaps = caps;
+      const toggleBadge = (id, isDisabled) => {
+        const el = document.getElementById(id);
+        if (!el) return;
+        if (isDisabled) el.classList.remove('hidden');
+        else el.classList.add('hidden');
+      };
+      toggleBadge('cap-pill-camera', caps.camera === false);
+      toggleBadge('cap-pill-clipboard', caps.clipboard === false);
+      toggleBadge('cap-pill-files', caps.files === false);
+      toggleBadge('cap-pill-screen', caps.screenshot === false && caps.stream_screen === false);
+
+      const appsBanner = document.getElementById('apps-disabled-banner');
+      if (appsBanner) {
+        if (caps.process_control === false) {
+          appsBanner.classList.remove('hidden');
+          const pList = document.getElementById('processList');
+          if (pList) {
+            pList.innerHTML = '<div class="text-center py-6 text-on-surface-variant text-xs">Process control disabled on desktop host.</div>';
+          }
+        } else {
+          appsBanner.classList.add('hidden');
+        }
+      }
+    }
+
+    window.onCapabilitiesUpdated = function(caps) {
+      applyCapabilitiesUi(caps);
+    };
+
+    function refreshPolicyAndAuditUi() {
+      if (window.Android && window.Android.fetchPolicyState) {
+        window.Android.fetchPolicyState();
+      }
+      refreshAuditOnlyUi();
+    }
+
+    function refreshAuditOnlyUi() {
+      const q = (document.getElementById('audit-search-input')?.value || '').trim();
+      if (window.Android && window.Android.fetchAuditLog) {
+        window.Android.fetchAuditLog(50, q);
+      }
+    }
+
+    function addDenyRuleUi() {
+      const inp = document.getElementById('deny-rule-input');
+      const pat = (inp ? inp.value : '').trim();
+      if (!pat || pat.length < 2) {
+        alert('Enter at least 2 characters for the deny rule prefix');
+        return;
+      }
+      if (window.Android && window.Android.addDenyRule) {
+        window.Android.addDenyRule(pat, 'prefix');
+        if (inp) inp.value = '';
+      }
+    }
+
+    window.onPolicyData = function(data) {
+      if (!data) return;
+      if (data.capabilities) applyCapabilitiesUi(data.capabilities);
+      const pol = data.policy || {};
+      const grants = Array.isArray(pol.grants) ? pol.grants : [];
+      const denies = Array.isArray(pol.denyRules) ? pol.denyRules : [];
+
+      const gList = document.getElementById('active-grants-list');
+      if (gList) {
+        gList.innerHTML = '';
+        if (grants.length === 0) {
+          gList.innerHTML = '<div class="px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20">No active temporary grants.</div>';
+        } else {
+          const now = Date.now();
+          grants.forEach(g => {
+            const remMin = Math.max(1, Math.ceil((Number(g.expiresAt || 0) - now) / 60000));
+            const row = document.createElement('div');
+            row.className = 'flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20';
+            const left = document.createElement('div');
+            left.className = 'min-w-0';
+            const pat = document.createElement('div');
+            pat.className = 'font-mono font-semibold text-on-surface truncate';
+            pat.textContent = g.pattern || '';
+            const meta = document.createElement('div');
+            meta.className = 'text-[10px] text-secondary';
+            meta.textContent = `${remMin}m left · uses: ${g.usesCount || 0}`;
+            left.appendChild(pat);
+            left.appendChild(meta);
+
+            const revBtn = document.createElement('button');
+            revBtn.type = 'button';
+            revBtn.className = 'shrink-0 px-2.5 py-1 rounded-full bg-error-container text-error text-[10px] font-semibold';
+            revBtn.textContent = 'Revoke';
+            revBtn.onclick = () => { if (window.Android && window.Android.revokeGrant) window.Android.revokeGrant(g.id); };
+
+            row.appendChild(left);
+            row.appendChild(revBtn);
+            gList.appendChild(row);
+          });
+        }
+      }
+
+      const dList = document.getElementById('deny-rules-list');
+      if (dList) {
+        dList.innerHTML = '';
+        if (denies.length === 0) {
+          dList.innerHTML = '<div class="px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20">No custom deny rules.</div>';
+        } else {
+          denies.forEach(r => {
+            const row = document.createElement('div');
+            row.className = 'flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20';
+            const pat = document.createElement('div');
+            pat.className = 'font-mono text-on-surface truncate min-w-0';
+            pat.textContent = `[${r.matchType || 'prefix'}] ${r.pattern || ''}`;
+            const delBtn = document.createElement('button');
+            delBtn.type = 'button';
+            delBtn.className = 'shrink-0 px-2.5 py-1 rounded-full bg-surface-container text-on-surface text-[10px] font-semibold';
+            delBtn.textContent = 'Delete';
+            delBtn.onclick = () => { if (window.Android && window.Android.removeDenyRule) window.Android.removeDenyRule(r.id); };
+            row.appendChild(pat);
+            row.appendChild(delBtn);
+            dList.appendChild(row);
+          });
+        }
+      }
+    };
+
+    window.onAuditData = function(data) {
+      const audit = data && data.audit ? data.audit : null;
+      if (!audit) return;
+      const ver = audit.verification || {};
+      const badge = document.getElementById('audit-chain-badge');
+      if (badge) {
+        badge.className = (ver.ok ? 'risk-badge-low' : 'risk-badge-high') + ' px-2 py-0.5 rounded-full text-[10px] font-bold';
+        badge.textContent = ver.ok ? `Chain Verified (${ver.count || 0})` : `Tamper at #${ver.brokenAtSeq || '?'}`;
+      }
+
+      const list = document.getElementById('audit-log-list');
+      if (!list) return;
+      const entries = Array.isArray(audit.entries) ? audit.entries : [];
+      list.innerHTML = '';
+      if (entries.length === 0) {
+        list.innerHTML = '<div class="px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20 text-on-surface-variant">No audit entries yet.</div>';
+        return;
+      }
+      entries.forEach(e => {
+        const row = document.createElement('div');
+        row.className = 'px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant/20 flex flex-col gap-0.5';
+        const top = document.createElement('div');
+        top.className = 'flex items-center justify-between gap-2';
+        const outcomeEl = document.createElement('span');
+        outcomeEl.className = 'font-bold text-[10px] uppercase text-primary';
+        outcomeEl.textContent = `#${e.seq} · ${e.outcome || ''}`;
+        const timeEl = document.createElement('span');
+        timeEl.className = 'text-[10px] font-mono text-secondary';
+        timeEl.textContent = e.ts ? new Date(e.ts).toLocaleTimeString() : '';
+        top.appendChild(outcomeEl);
+        top.appendChild(timeEl);
+
+        const sumEl = document.createElement('div');
+        sumEl.className = 'font-mono text-on-surface break-all';
+        sumEl.textContent = e.summary || '';
+
+        row.appendChild(top);
+        row.appendChild(sumEl);
+        list.appendChild(row);
+      });
+    };
+
     window.addEventListener('load', () => {
       loadRecentLaptopEventsAndPrefs();
       refreshPairingInfoUi();
       refreshPendingApprovalsQueue();
+      if (window.Android && window.Android.getCachedCapabilitiesJson) {
+        try {
+          applyCapabilitiesUi(JSON.parse(window.Android.getCachedCapabilitiesJson() || '{}'));
+        } catch {}
+      }
       setTimeout(syncConnectionState, 300);
       setTimeout(syncConnectionState, 1200);
       setTimeout(syncConnectionState, 2500);

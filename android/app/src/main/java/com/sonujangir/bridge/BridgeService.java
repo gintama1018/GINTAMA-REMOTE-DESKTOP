@@ -98,6 +98,9 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         void onPairingBound(String desktopId, String desktopName, String desktopPubPem);
         void onPairingError(String errorMessage);
         void onPairingRevoked(String peerId);
+        void onCapabilitiesUpdated(JSONObject capabilitiesJson);
+        void onAuditData(JSONObject auditData);
+        void onPolicyData(JSONObject policyData);
     }
 
     private ServiceCallback activityCallback;
@@ -877,6 +880,27 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         updateServiceNotification("Pairing revoked • Scan QR to pair");
         if (activityCallback != null) {
             activityCallback.onPairingRevoked(peerId);
+        }
+    }
+
+    @Override
+    public void onCapabilitiesUpdated(JSONObject capabilitiesJson) {
+        if (activityCallback != null) {
+            activityCallback.onCapabilitiesUpdated(capabilitiesJson);
+        }
+    }
+
+    @Override
+    public void onAuditData(JSONObject auditData) {
+        if (activityCallback != null) {
+            activityCallback.onAuditData(auditData);
+        }
+    }
+
+    @Override
+    public void onPolicyData(JSONObject policyData) {
+        if (activityCallback != null) {
+            activityCallback.onPolicyData(policyData);
         }
     }
 

@@ -100,7 +100,7 @@ function main() {
     if (totalBytes > MAX_STDIN_BYTES) {
       return finish({ decision: getFailDecision(), reason: 'Hook payload too large' });
     }
-    sendToAgent(Buffer.concat(chunks).toString('utf8'));
+    sendToAgent(Buffer.concat(chunks).toString('utf8').replace(/^\uFEFF/, ''));
   });
   process.stdin.on('error', () => {
     finish({ decision: getFailDecision(), reason: 'Hook stdin error' });

@@ -18,6 +18,7 @@ public class ApprovalItem {
     public String localDigest;
     public String remoteDigest;
     public boolean digestMatches;
+    public CommandRiskClassifier.RiskResult risk;
 
     public ApprovalItem(String rid, String tool, String command, String cwd, String workspace, String conversation, long remainingMs) {
         this(rid, tool, command, "{}", cwd, workspace, conversation, remainingMs, System.currentTimeMillis() + remainingMs, "");
@@ -45,6 +46,7 @@ public class ApprovalItem {
         this.expMs = expMs;
         this.receivedElapsedMs = SystemClock.elapsedRealtime();
         this.remoteDigest = remoteDigest != null ? remoteDigest : "";
+        this.risk = CommandRiskClassifier.analyze(this.tool, this.command, this.cwd, this.workspace);
 
         try {
             JSONObject parsedArgs = new JSONObject(this.argsJson);

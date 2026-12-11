@@ -1,0 +1,89 @@
+name: Bridge Remote CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  node-security-suites:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install relay & desktop dependencies
+        run: |
+          npm --prefix relay ci
+          npm --prefix desktop ci
+
+      - name: Syntax check Node modules
+        run: |
+          for f in relay/server.js desktop/*.js; do
+            echo "Checking $f"
+            node --check "$f"
+          done
+
+      - name: Run Phase 0–3 security & policy acceptance suites
+        run: |
+          node tests/phase0_security.test.js
+          node tests/phase1_trust_core.test.js
+          node tests/phase2_privacy_power.test.js
+          node tests/phase3_policy_audit.test.js
+          node spikes/s03_failure_semantics/run_spike_s03.js
+
+  windows-native-helpers:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build native Windows helpers (.NET 4 csc)
+        run: cmd /c desktop\build_native.bat
+
+      - name: Verify binaries & generate SHA-256 checksums
+        shell: pwsh
+        run: |
+          $bins = @('bridge_native.exe','volume_control.exe','BridgeMonitor.exe','BridgeDropZone.exe','BridgeTray.exe')
+          New-Item -ItemType Directory -Force dist | Out-Null
+          foreach ($b in $bins) {
+            $p = Join-Path "desktop" $b
+            if (-not (Test-Path $p)) { throw "Missing compiled binary: $p" }
+            $h = (Get-FileHash -Path $p -Algorithm SHA256).Hash.ToLower()
+            "$h  desktop/$b" | Add-Content -Path dist/SHA256SUMS.txt
+          }
+          Get-Content dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-helpers
+          path: |
+            desktop/*.exe
+            dist/SHA256SUMS.txt
+
+  android-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug & R8-Minified Release APKs
+        run: gradle -p android assembleDebug assembleRelease --no-daemon
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bridge-remote-apks
+          path: |
+            android/app/build/outputs/apk/debug/*.apk
+            android/app/build/outputs/apk/release/*.apk

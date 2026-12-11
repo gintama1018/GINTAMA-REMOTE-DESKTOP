@@ -275,20 +275,25 @@ function connectAuthedWs(url, deviceId, role, keys, extraAuth = {}) {
     }, JSON.stringify({ toolCall: { name: 'run_command', args: { CommandLine: secretCmd } }, cwd: process.cwd() }));
 
     let encReqRaw = null;
+    let aprReq = null;
     for (let i = 0; i < 40; i++) {
-      encReqRaw = phoneConn.messages.find(m => m.v === 2 && m.enc && !m._checked);
-      if (encReqRaw) break;
+      for (const m of phoneConn.messages.filter(x => x.v === 2 && x.enc && !x._checked)) {
+        m._checked = true;
+        const rawWireText = JSON.stringify(m);
+        assert(!rawWireText.includes('TOP_SECRET_PHASE2_TOKEN_9981'), 'Relay ciphertext MUST NOT expose command plaintext');
+        assert(!rawWireText.includes('approval.request'), 'Relay ciphertext MUST NOT expose inner payload type');
+        assert.strictEqual(m.payload, undefined);
+        const dec = decryptInboundToPhone(m);
+        if (dec.t === 'approval.request') {
+          encReqRaw = m;
+          aprReq = dec;
+          break;
+        }
+      }
+      if (aprReq) break;
       await sleep(50);
     }
-    assert(encReqRaw, 'Phone must receive v=2 encrypted envelope');
-    encReqRaw._checked = true;
-    const rawWireText = JSON.stringify(encReqRaw);
-    assert(!rawWireText.includes('TOP_SECRET_PHASE2_TOKEN_9981'), 'Relay ciphertext MUST NOT expose command plaintext');
-    assert(!rawWireText.includes('approval.request'), 'Relay ciphertext MUST NOT expose inner payload type');
-    assert.strictEqual(encReqRaw.payload, undefined);
-
-    const aprReq = decryptInboundToPhone(encReqRaw);
-    assert.strictEqual(aprReq.t, 'approval.request');
+    assert(encReqRaw && aprReq, 'Phone must receive encrypted approval.request envelope');
     assert.strictEqual(aprReq.body.command, secretCmd);
 
     // Send encrypted receipt + encrypted ECDSA signed Allow

@@ -13,3 +13,9 @@ __pycache__/
 bridge.config.json
 .relay_state.json*
 spikes/**/_tmp_state/
+tests/_tmp_*/
+*.jks
+*.keystore
+android/keystore.properties
+dist/
+desktop/*.next.exe

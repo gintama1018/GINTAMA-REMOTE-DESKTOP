@@ -259,6 +259,30 @@ public class MainActivity extends AppCompatActivity
         }
     }
 
+    private JSONObject buildRiskJson(ApprovalItem item) {
+        JSONObject riskJson = new JSONObject();
+        try {
+            CommandRiskClassifier.RiskResult r = item != null ? item.risk : null;
+            riskJson.put("level", r != null ? r.level : "low");
+            riskJson.put("score", r != null ? r.score : 10);
+            riskJson.put("outsideWorkspace", r != null && r.outsideWorkspace);
+            riskJson.put("grantEligible", r != null && r.grantEligible);
+            riskJson.put("grantPrefix", r != null ? r.grantPrefix : "");
+            JSONArray reasons = new JSONArray();
+            if (r != null) {
+                for (String s : r.reasons) reasons.put(s);
+            }
+            riskJson.put("reasons", reasons);
+            JSONArray highlights = new JSONArray();
+            if (r != null) {
+                for (String s : r.highlights) highlights.put(s);
+            }
+            riskJson.put("highlights", highlights);
+        } catch (Exception ignored) {
+        }
+        return riskJson;
+    }
+
     private void deliverApprovalToWebView(ApprovalItem item) {
         runOnUiThread(() -> {
             try {
@@ -277,6 +301,7 @@ public class MainActivity extends AppCompatActivity
                 json.put("remaining_ms", item.getCurrentRemainingMs());
                 json.put("exp", item.expMs);
                 json.put("queueCount", qCount);
+                json.put("risk", buildRiskJson(item));
                 try {
                     json.put("args", new JSONObject(item.argsJson));
                 } catch (Exception ignored) {
@@ -602,6 +627,39 @@ public class MainActivity extends AppCompatActivity
     }
 
     @Override
+    public void onCapabilitiesUpdated(JSONObject capabilitiesJson) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded && capabilitiesJson != null) {
+                webView.evaluateJavascript(
+                        "if(window.onCapabilitiesUpdated) window.onCapabilitiesUpdated(" + capabilitiesJson.toString() + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onAuditData(JSONObject auditData) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded && auditData != null) {
+                webView.evaluateJavascript(
+                        "if(window.onAuditData) window.onAuditData(" + auditData.toString() + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
+    public void onPolicyData(JSONObject policyData) {
+        runOnUiThread(() -> {
+            if (webView != null && pageLoaded && policyData != null) {
+                webView.evaluateJavascript(
+                        "if(window.onPolicyData) window.onPolicyData(" + policyData.toString() + ");",
+                        null);
+            }
+        });
+    }
+
+    @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == 2001 && resultCode == RESULT_OK && data != null && data.getData() != null) {
@@ -698,7 +756,7 @@ public class MainActivity extends AppCompatActivity
         }
     }
 
-    private void authenticateAndSendAllow(String rid) {
+    private void authenticateAndSendAllow(String rid, int grantMinutes) {
         BridgeService svc = BridgeService.getInstance();
         final ApprovalItem item = (svc != null ? svc.getApprovalByRid(rid) : null);
         if (item == null || item.isExpired()) {
@@ -713,6 +771,9 @@ public class MainActivity extends AppCompatActivity
                 webView.evaluateJavascript("if(window.onApprovalReset) window.onApprovalReset();", null);
             return;
         }
+        final int allowedGrantMins = (item.risk != null && item.risk.grantEligible && grantMinutes > 0)
+                ? Math.min(60, grantMinutes)
+                : 0;
 
         final Signature decisionSig;
         try {
@@ -769,8 +830,14 @@ public class MainActivity extends AppCompatActivity
                                     "allow",
                                     item.expMs,
                                     client.getDeviceId());
+                            JSONObject grantSpec = null;
+                            if (allowedGrantMins > 0) {
+                                grantSpec = new JSONObject();
+                                grantSpec.put("minutes", allowedGrantMins);
+                                grantSpec.put("scope", "prefix");
+                            }
                             boolean sent = client.sendSignedDecision(item.rid, "allow", item.localDigest, item.expMs,
-                                    sigB64);
+                                    sigB64, grantSpec);
                             NotificationHelper.cancelNotification(MainActivity.this, item.rid);
                             if (sent) {
                                 Toast.makeText(MainActivity.this, "Signed • awaiting desktop ack", Toast.LENGTH_SHORT)
@@ -821,15 +888,20 @@ public class MainActivity extends AppCompatActivity
 
         @JavascriptInterface
         public void sendDecision(String rid, String decision) {
+            sendDecisionWithOptions(rid, decision, 0, "");
+        }
+
+        @JavascriptInterface
+        public void sendDecisionWithOptions(String rid, String decision, int grantMinutes, String denyPattern) {
             runOnUiThread(() -> {
                 if ("allow".equals(decision)) {
                     // Never allow WebView to approve without native BiometricPrompt CryptoObject
                     // signature
-                    authenticateAndSendAllow(rid);
+                    authenticateAndSendAllow(rid, grantMinutes);
                     return;
                 }
                 BridgeClient client = getActiveClient();
-                boolean sent = (client != null && client.sendDecision(rid, "deny"));
+                boolean sent = (client != null && client.sendDecisionWithDenyRule(rid, "deny", denyPattern));
                 NotificationHelper.cancelNotification(MainActivity.this, rid);
                 if (sent) {
                     Toast.makeText(MainActivity.this, "Deny sent — awaiting ack", Toast.LENGTH_SHORT).show();
@@ -948,6 +1020,7 @@ public class MainActivity extends AppCompatActivity
                         o.put("digest", it.localDigest);
                         o.put("remaining_ms", it.getCurrentRemainingMs());
                         o.put("exp", it.expMs);
+                        o.put("risk", buildRiskJson(it));
                         try {
                             o.put("args", new JSONObject(it.argsJson));
                         } catch (Exception ignored) {
@@ -1140,6 +1213,58 @@ public class MainActivity extends AppCompatActivity
                 if (client != null)
                     client.closeApp(pid, force);
                 Toast.makeText(MainActivity.this, "Terminating PID " + pid, Toast.LENGTH_SHORT).show();
+            });
+        }
+
+        @JavascriptInterface
+        public String getCachedCapabilitiesJson() {
+            BridgeClient client = getActiveClient();
+            JSONObject caps = client != null ? client.getLatestCapabilities() : null;
+            return caps != null ? caps.toString() : "{}";
+        }
+
+        @JavascriptInterface
+        public void fetchAuditLog(int limit, String filter) {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.fetchAuditLog(limit, filter);
+            });
+        }
+
+        @JavascriptInterface
+        public void fetchPolicyState() {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.fetchPolicyState();
+            });
+        }
+
+        @JavascriptInterface
+        public void addDenyRule(String pattern, String matchType) {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.addDenyRule(pattern, matchType, "Added on phone");
+            });
+        }
+
+        @JavascriptInterface
+        public void removeDenyRule(String id) {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.removeDenyRule(id);
+            });
+        }
+
+        @JavascriptInterface
+        public void revokeGrant(String id) {
+            runOnUiThread(() -> {
+                BridgeClient client = getActiveClient();
+                if (client != null)
+                    client.revokeGrant(id);
             });
         }
 

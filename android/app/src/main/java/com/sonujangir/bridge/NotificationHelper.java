@@ -68,12 +68,19 @@ public class NotificationHelper {
                 PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
         );
 
+        String riskTag = "";
+        if (item.risk != null && "high".equals(item.risk.level)) {
+            riskTag = "[HIGH RISK] ";
+        } else if (item.risk != null && "medium".equals(item.risk.level)) {
+            riskTag = "[MEDIUM RISK] ";
+        }
+
         NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("Permission Required: " + (item.tool != null ? item.tool : "Agent Command"))
+                .setContentTitle(riskTag + "Permission Required: " + (item.tool != null ? item.tool : "Agent Command"))
                 .setContentText(item.command != null ? item.command : "Tap to inspect & authenticate")
                 .setStyle(new NotificationCompat.BigTextStyle()
-                        .setBigContentTitle("Antigravity: " + item.tool)
+                        .setBigContentTitle(riskTag + "Antigravity: " + item.tool)
                         .bigText("Command:\n" + item.command + "\n\nDir: " + item.cwd + "\n\nTap to review & approve with Biometrics."))
                 .setPriority(NotificationCompat.PRIORITY_MAX)
                 .setCategory(NotificationCompat.CATEGORY_ALARM)

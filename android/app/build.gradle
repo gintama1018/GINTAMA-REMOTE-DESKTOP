@@ -16,10 +16,31 @@ android {
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
     }
 
+    signingConfigs {
+        release {
+            def ksProps = new Properties()
+            def ksFile = rootProject.file('keystore.properties')
+            if (ksFile.exists()) {
+                ksFile.withInputStream { ksProps.load(it) }
+            }
+            def storePath = System.getenv('BRIDGE_KEYSTORE_PATH') ?: ksProps.getProperty('storeFile')
+            if (storePath) {
+                storeFile file(storePath)
+                storePassword System.getenv('BRIDGE_KEYSTORE_PASS') ?: ksProps.getProperty('storePassword')
+                keyAlias System.getenv('BRIDGE_KEY_ALIAS') ?: ksProps.getProperty('keyAlias')
+                keyPassword System.getenv('BRIDGE_KEY_PASS') ?: ksProps.getProperty('keyPassword')
+            }
+        }
+    }
+
     buildTypes {
         release {
-            minifyEnabled false
+            minifyEnabled true
+            shrinkResources true
             proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
+            if (signingConfigs.release.storeFile != null && signingConfigs.release.storeFile.exists()) {
+                signingConfig signingConfigs.release
+            }
         }
     }
     compileOptions {

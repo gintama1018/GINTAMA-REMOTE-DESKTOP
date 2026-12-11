@@ -1,4 +1,5 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -107,6 +108,14 @@ namespace BridgeTray
             ToolStripMenuItem statusItem = new ToolStripMenuItem("Status & Fingerprints...");
             statusItem.Click += delegate { ShowStatusDialog(); };
             menu.Items.Add(statusItem);
+
+            ToolStripMenuItem capsItem = new ToolStripMenuItem("Capabilities Policy...");
+            capsItem.Click += delegate { OpenCapabilitiesDialog(); };
+            menu.Items.Add(capsItem);
+
+            ToolStripMenuItem auditItem = new ToolStripMenuItem("Audit Chain & Grants...");
+            auditItem.Click += delegate { OpenAuditPolicyDialog(); };
+            menu.Items.Add(auditItem);
 
             _pauseItem = new ToolStripMenuItem("Pause Remote Actions");
             _pauseItem.Click += delegate { TogglePause(); };
@@ -496,6 +505,22 @@ namespace BridgeTray
             PollStatus();
         }
 
+        private void OpenCapabilitiesDialog()
+        {
+            CapabilitiesForm form = new CapabilitiesForm(this);
+            form.ShowDialog();
+            PollStatus();
+        }
+
+        private void OpenAuditPolicyDialog()
+        {
+            AuditPolicyForm form = new AuditPolicyForm(this);
+            form.ShowDialog();
+            PollStatus();
+        }
+
+        internal JavaScriptSerializer JsonSerializer { get { return _json; } }
+
         internal static bool GetBool(Dictionary<string, object> d, string k)
         {
             object v;
@@ -692,6 +717,286 @@ namespace BridgeTray
             {
                 _statusLabel.Text = "Confirm error: " + ex.Message;
                 _confirmBtn.Enabled = true;
+            }
+        }
+    }
+
+    internal sealed class CapabilitiesForm : Form
+    {
+        private readonly TrayAppContext _ctx;
+        private readonly Dictionary<string, CheckBox> _boxes = new Dictionary<string, CheckBox>();
+        private readonly Label _infoLabel;
+
+        private static readonly string[,] CAP_DEFS = new string[,] {
+            { "approvals", "Command Approvals (Core)" },
+            { "lock", "Lock Screen (Win32)" },
+            { "system_stats", "System Telemetry & Stats" },
+            { "notifications", "OS Lock/Power Alerts" },
+            { "toast_mirror", "Windows Toast Mirroring" },
+            { "screenshot", "Screenshot Capture" },
+            { "stream_screen", "Live Screen Video Stream" },
+            { "display_audio", "Display Sleep & Volume" },
+            { "process_control", "Running Apps & Kill [Elevated]" },
+            { "clipboard", "Manual Clipboard Access [Sensitive]" },
+            { "clipboard_autosync", "Clipboard Auto-Sync [High Risk]" },
+            { "files", "File Transfer [High Risk]" },
+            { "camera", "Webcam & Sentry Mode [High Risk]" }
+        };
+
+        public CapabilitiesForm(TrayAppContext ctx)
+        {
+            _ctx = ctx;
+            Text = "Bridge — Desktop Capabilities Policy";
+            Size = new Size(420, 490);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(250, 248, 245);
+
+            _infoLabel = new Label();
+            _infoLabel.Text = "Changes apply live to agent.js, save to config.json, and sync to your phone:";
+            _infoLabel.Location = new Point(18, 14);
+            _infoLabel.Size = new Size(370, 34);
+            _infoLabel.Font = new Font("Segoe UI", 9f);
+            Controls.Add(_infoLabel);
+
+            Panel listPanel = new Panel();
+            listPanel.Location = new Point(18, 52);
+            listPanel.Size = new Size(370, 342);
+            listPanel.AutoScroll = true;
+            listPanel.BorderStyle = BorderStyle.FixedSingle;
+            listPanel.BackColor = Color.White;
+            Controls.Add(listPanel);
+
+            int y = 10;
+            for (int i = 0; i < CAP_DEFS.GetLength(0); i++)
+            {
+                string key = CAP_DEFS[i, 0];
+                string label = CAP_DEFS[i, 1];
+                CheckBox cb = new CheckBox();
+                cb.Text = label;
+                cb.Location = new Point(12, y);
+                cb.Size = new Size(332, 22);
+                cb.Font = new Font("Segoe UI", 9f);
+                listPanel.Controls.Add(cb);
+                _boxes[key] = cb;
+                y += 25;
+            }
+
+            Button saveBtn = new Button();
+            saveBtn.Text = "Apply & Sync";
+            saveBtn.Location = new Point(18, 404);
+            saveBtn.Size = new Size(210, 36);
+            saveBtn.BackColor = Color.FromArgb(194, 101, 42);
+            saveBtn.ForeColor = Color.White;
+            saveBtn.FlatStyle = FlatStyle.Flat;
+            saveBtn.Click += delegate { SaveCapabilities(); };
+            Controls.Add(saveBtn);
+
+            Button cancelBtn = new Button();
+            cancelBtn.Text = "Close";
+            cancelBtn.Location = new Point(242, 404);
+            cancelBtn.Size = new Size(146, 36);
+            cancelBtn.Click += delegate { Close(); };
+            Controls.Add(cancelBtn);
+
+            Load += delegate { LoadCapabilities(); };
+        }
+
+        private void LoadCapabilities()
+        {
+            try
+            {
+                Dictionary<string, object> st = _ctx.CallIpc("GET", "/status", null);
+                object capsObj;
+                if (st != null && st.TryGetValue("capabilities", out capsObj) && capsObj is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> caps = (Dictionary<string, object>)capsObj;
+                    foreach (KeyValuePair<string, CheckBox> kv in _boxes)
+                    {
+                        kv.Value.Checked = TrayAppContext.GetBool(caps, kv.Key);
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _infoLabel.Text = "Unable to read agent capabilities: " + ex.Message;
+            }
+        }
+
+        private void SaveCapabilities()
+        {
+            try
+            {
+                Dictionary<string, object> caps = new Dictionary<string, object>();
+                foreach (KeyValuePair<string, CheckBox> kv in _boxes)
+                {
+                    caps[kv.Key] = kv.Value.Checked;
+                }
+                Dictionary<string, object> payload = new Dictionary<string, object>();
+                payload["capabilities"] = caps;
+                string json = _ctx.JsonSerializer.Serialize(payload);
+                Dictionary<string, object> res = _ctx.CallIpc("POST", "/capabilities", json);
+                if (TrayAppContext.GetBool(res, "ok"))
+                {
+                    MessageBox.Show("Capabilities updated and synced to paired phone.", "Bridge Policy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                    Close();
+                }
+                else
+                {
+                    MessageBox.Show("Update failed: " + TrayAppContext.GetStr(res, "error"), "Bridge Policy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Failed updating capabilities: " + ex.Message, "Bridge Policy", MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
+        }
+    }
+
+    internal sealed class AuditPolicyForm : Form
+    {
+        private readonly TrayAppContext _ctx;
+        private readonly Label _chainLabel;
+        private readonly TextBox _logBox;
+
+        public AuditPolicyForm(TrayAppContext ctx)
+        {
+            _ctx = ctx;
+            Text = "Bridge — Audit Chain & Active Grants";
+            Size = new Size(560, 480);
+            FormBorderStyle = FormBorderStyle.FixedDialog;
+            MaximizeBox = false;
+            StartPosition = FormStartPosition.CenterScreen;
+            BackColor = Color.FromArgb(250, 248, 245);
+
+            _chainLabel = new Label();
+            _chainLabel.Text = "Verifying audit hash chain...";
+            _chainLabel.Location = new Point(16, 14);
+            _chainLabel.Size = new Size(512, 24);
+            _chainLabel.Font = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+            Controls.Add(_chainLabel);
+
+            _logBox = new TextBox();
+            _logBox.Multiline = true;
+            _logBox.ReadOnly = true;
+            _logBox.ScrollBars = ScrollBars.Vertical;
+            _logBox.Location = new Point(16, 44);
+            _logBox.Size = new Size(512, 344);
+            _logBox.Font = new Font("Consolas", 8.5f);
+            _logBox.BackColor = Color.White;
+            Controls.Add(_logBox);
+
+            Button clearGrantsBtn = new Button();
+            clearGrantsBtn.Text = "Revoke All Active Grants";
+            clearGrantsBtn.Location = new Point(16, 398);
+            clearGrantsBtn.Size = new Size(210, 34);
+            clearGrantsBtn.Click += delegate { RevokeAllGrants(); };
+            Controls.Add(clearGrantsBtn);
+
+            Button refreshBtn = new Button();
+            refreshBtn.Text = "Refresh";
+            refreshBtn.Location = new Point(240, 398);
+            refreshBtn.Size = new Size(130, 34);
+            refreshBtn.Click += delegate { LoadData(); };
+            Controls.Add(refreshBtn);
+
+            Button closeBtn = new Button();
+            closeBtn.Text = "Close";
+            closeBtn.Location = new Point(384, 398);
+            closeBtn.Size = new Size(144, 34);
+            closeBtn.Click += delegate { Close(); };
+            Controls.Add(closeBtn);
+
+            Load += delegate { LoadData(); };
+        }
+
+        private void LoadData()
+        {
+            try
+            {
+                Dictionary<string, object> auditRes = _ctx.CallIpc("GET", "/audit", null);
+                Dictionary<string, object> polRes = _ctx.CallIpc("GET", "/policy", null);
+
+                bool chainOk = false;
+                int count = 0;
+                object verObj;
+                if (auditRes != null && auditRes.TryGetValue("verification", out verObj) && verObj is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> ver = (Dictionary<string, object>)verObj;
+                    chainOk = TrayAppContext.GetBool(ver, "ok");
+                    count = Convert.ToInt32(ver["count"]);
+                }
+
+                StringBuilder sb = new StringBuilder();
+                object polObj;
+                int grantCount = 0;
+                int denyCount = 0;
+                if (polRes != null && polRes.TryGetValue("policy", out polObj) && polObj is Dictionary<string, object>)
+                {
+                    Dictionary<string, object> pol = (Dictionary<string, object>)polObj;
+                    IList grants = pol.ContainsKey("grants") && pol["grants"] is IList ? (IList)pol["grants"] : new ArrayList();
+                    IList denies = pol.ContainsKey("denyRules") && pol["denyRules"] is IList ? (IList)pol["denyRules"] : new ArrayList();
+                    grantCount = grants.Count;
+                    denyCount = denies.Count;
+                    if (grants.Count > 0)
+                    {
+                        sb.AppendLine("=== ACTIVE TIME-BOXED GRANTS ===");
+                        foreach (object gObj in grants)
+                        {
+                            Dictionary<string, object> g = gObj as Dictionary<string, object>;
+                            if (g != null) sb.AppendLine(" - [" + TrayAppContext.GetStr(g, "id") + "] " + TrayAppContext.GetStr(g, "pattern") + " (" + TrayAppContext.GetStr(g, "minutes") + "m)");
+                        }
+                        sb.AppendLine();
+                    }
+                    if (denies.Count > 0)
+                    {
+                        sb.AppendLine("=== AUTO-DENY RULES ===");
+                        foreach (object dObj in denies)
+                        {
+                            Dictionary<string, object> d = dObj as Dictionary<string, object>;
+                            if (d != null) sb.AppendLine(" - [" + TrayAppContext.GetStr(d, "matchType") + "] " + TrayAppContext.GetStr(d, "pattern"));
+                        }
+                        sb.AppendLine();
+                    }
+                }
+
+                _chainLabel.Text = (chainOk ? "VERIFIED SHA-256 AUDIT CHAIN" : "AUDIT CHAIN TAMPER DETECTED") +
+                    " (" + count + " entries | " + grantCount + " grants | " + denyCount + " deny rules)";
+                _chainLabel.ForeColor = chainOk ? Color.FromArgb(46, 125, 50) : Color.DarkRed;
+
+                sb.AppendLine("=== RECENT AUDIT LOG ===");
+                object entObj;
+                if (auditRes != null && auditRes.TryGetValue("entries", out entObj) && entObj is IList)
+                {
+                    foreach (object itemObj in (IList)entObj)
+                    {
+                        Dictionary<string, object> e = itemObj as Dictionary<string, object>;
+                        if (e == null) continue;
+                        sb.AppendLine("#" + TrayAppContext.GetStr(e, "seq") + " [" + TrayAppContext.GetStr(e, "ts") + "] " +
+                            TrayAppContext.GetStr(e, "outcome") + " | risk=" + TrayAppContext.GetStr(e, "risk") + " | " +
+                            TrayAppContext.GetStr(e, "summary"));
+                    }
+                }
+                _logBox.Text = sb.ToString();
+            }
+            catch (Exception ex)
+            {
+                _chainLabel.Text = "Failed loading audit/policy: " + ex.Message;
+            }
+        }
+
+        private void RevokeAllGrants()
+        {
+            try
+            {
+                Dictionary<string, object> res = _ctx.CallIpc("POST", "/policy/revoke-grants", "{}");
+                MessageBox.Show("Cleared " + TrayAppContext.GetStr(res, "cleared") + " active grants.", "Bridge Policy", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                LoadData();
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show("Revoke failed: " + ex.Message, "Bridge Policy", MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
     }
