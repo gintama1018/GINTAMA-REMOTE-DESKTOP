@@ -2,6 +2,10 @@
 .SYNOPSIS
   Packages a portable release ZIP + SHA256SUMS.txt under dist/ for GitHub Releases.
 #>
+param(
+  [switch]$SkipNativeBuild
+)
+
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 $distDir = Join-Path $root "dist"
@@ -10,8 +14,10 @@ $stageDir = Join-Path $distDir "BridgeRemote-win64"
 if (Test-Path $stageDir) { Remove-Item -Path $stageDir -Recurse -Force }
 New-Item -ItemType Directory -Force -Path $stageDir | Out-Null
 
-& cmd.exe /c "`"$root\desktop\build_native.bat`""
-if ($LASTEXITCODE -ne 0) { throw "Native binary build failed" }
+if (-not $SkipNativeBuild) {
+  & cmd.exe /c "`"$root\desktop\build_native.bat`""
+  if ($LASTEXITCODE -ne 0) { throw "Native binary build failed" }
+}
 
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "desktop") | Out-Null
 New-Item -ItemType Directory -Force -Path (Join-Path $stageDir "installer") | Out-Null
@@ -32,9 +38,9 @@ Compress-Archive -Path $stageDir -DestinationPath $zipPath
 $sums = @()
 $zipHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLower()
 $sums += "$zipHash  BridgeRemote-win64.zip"
-$apkPath = Join-Path $root "android\app\build\outputs\apk\release\app-release-unsigned.apk"
+$apkPath = Join-Path $root "android\app\build\outputs\apk\release\app-release.apk"
 if (-not (Test-Path $apkPath)) {
-  $apkPath = Join-Path $root "android\app\build\outputs\apk\release\app-release.apk"
+  $apkPath = Join-Path $root "android\app\build\outputs\apk\release\app-release-unsigned.apk"
 }
 if (Test-Path $apkPath) {
   Copy-Item -Path $apkPath -Destination (Join-Path $distDir "BridgeRemote-release.apk") -Force
