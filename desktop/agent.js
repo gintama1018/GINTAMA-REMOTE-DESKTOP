@@ -682,9 +682,8 @@ function connectToRelay() {
     reconnectTimer = null;
   }
 
-  const wsUrl = `${CONFIG.relayUrl}?deviceId=${encodeURIComponent(CONFIG.deviceId)}&role=desktop`;
   try {
-    const ws = new WebSocket(wsUrl);
+    const ws = new WebSocket(CONFIG.relayUrl, { perMessageDeflate: false });
     let pingInterval = null;
     let isAlive = true;
 
@@ -744,7 +743,9 @@ function connectToRelay() {
       }
     };
 
-    ws.onerror = () => {};
+    ws.onerror = (err) => {
+      if (err && err.message) logger.warn('Relay', `Socket error: ${err.message}`);
+    };
   } catch (err) {
     logger.error('Relay', `Connect exception: ${err.message}`);
     isRelayConnected = false;
