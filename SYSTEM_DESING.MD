@@ -6,6 +6,8 @@
 | **Date** | 2026-11-13 |
 | **Depends on** | 01-PRD, 06-antigravity-integration |
 
+> **Implementation Note:** This is the early v0.1 design draft. For shipped Phase 0–3 implementation details (`127.0.0.1:48484` token-gated IPC, X25519 + XChaCha20 AEAD, and native Jetpack Compose UI), see [`README.md`](README.md).
+
 Labels: **[V-DOC]** vendor docs, **[V-3P]** third party, **[ASSUME]**, **[SPIKE-n]**.
 
 ---

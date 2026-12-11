@@ -6,6 +6,8 @@
 | **Date** | 2026-11-13 |
 | **Statuses used** | *Proposed* (reasoned, not yet validated), *Gated* (depends on a spike), *Accepted*, *Superseded* |
 
+> **Implementation Note:** Historical ADR snapshot from initial design. See [`README.md`](README.md) for the current implementation status matrix across Phases 0–3.
+
 Each record lists real alternatives, the trade-off, and what would make us revisit. Where the owner's input is still needed, that is stated rather than guessed.
 
 ---

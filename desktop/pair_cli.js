@@ -46,7 +46,7 @@ function sleep(ms) { return new Promise(r => setTimeout(r, ms)); }
     process.exit(1);
   }
 
-  console.log('\nScan this QR code in Bridge Remote (Phone -> Pair New Host -> Scan QR):\n');
+  console.log('\nScan this QR code in Bridge Remote (Settings -> Scan QR):\n');
   console.log(started.qrTerminal);
   console.log('\nOr paste Pairing URI manually:\n' + started.qrUri + '\n');
   console.log('Waiting for phone to connect & exchange public keys...');

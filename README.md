@@ -38,6 +38,8 @@ Bridge Remote is an out-of-band remote approval companion and workstation contro
 
 ## 2. Quick Setup (Windows + Android)
 
+Requires **Node.js >= 20** (tested on Node 20 LTS & 24), **.NET Framework 4.x `csc.exe`** on Windows for native helpers, and **JDK 17 + Android SDK 35** for APK builds.
+
 ### Step 1: Install Dependencies & Build Native Windows Helpers
 ```powershell
 npm --prefix relay install
@@ -68,7 +70,7 @@ gradle -p android assembleRelease
 ```
 *(To sign release builds, create gitignored `android/keystore.properties` or set `BRIDGE_KEYSTORE_PATH`, `BRIDGE_KEYSTORE_PASS`, `BRIDGE_KEY_ALIAS`, and `BRIDGE_KEY_PASS`.)*
 Output APKs: `android/app/build/outputs/apk/debug/app-debug.apk` and `android/app/build/outputs/apk/release/`.
-Open **Settings -> Scan Laptop QR** (or **Tunnels -> Pair New Host**), verify both screens show the exact same 6-digit SAS code, and tap **Confirm Matches**.
+Open **Settings -> Scan QR** (or paste the `bridge://pair?...` URI and tap **Pair**), verify both screens show the exact same 6-digit SAS code, and tap **Confirm Matches**.
 
 ---
 

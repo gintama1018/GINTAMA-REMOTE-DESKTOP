@@ -6,6 +6,8 @@
 | **Date** | 2026-11-13 |
 | **Protocol version** | 1 |
 
+> **Implementation Note:** This is the early v0.1 protocol draft (`Noise XXpsk3` baseline). The shipped Phase 1–3 codebase implements the §4 fallback (**X25519 + HKDF-SHA-256 + XChaCha20-Poly1305 AEAD**) with randomized device IDs (`ph_*`, `dev_laptop_*`) and `127.0.0.1:48484` authenticated IPC. See [`README.md`](README.md) for current behavior.
+
 This is a wire-format and behaviour specification. JSON blocks are message examples, not implementation code. Normative words (MUST, SHOULD) are used per RFC 2119.
 
 ---

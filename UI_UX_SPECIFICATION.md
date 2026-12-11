@@ -1,5 +1,7 @@
 # Bridge Remote · Mobile UI/UX Design Specification
 
+> **Historical Draft Notice:** This specification captures the initial dark-mode prototype layout. For the shipped **Warm Stone Material 3 Jetpack Compose** UI and Phase 1–3 architecture, see [`README.md`](README.md).
+
 | | |
 |---|---|
 | **Product** | Bridge Remote Companion (Mobile APK) |
@@ -98,7 +100,7 @@ Displays all real-time permission requests arriving from Antigravity agents runn
      * **Tool Badge:** Cyan/Blue pill showing tool name (e.g. `run_command`, `write_file`).
      * **Request ID:** Muted label (e.g. `ID: req_8f21bc`).
      * **Command Snippet Box:** Pitch-black background `#0B1120` with bright cyan monospace font. Shows exact terminal command. Horizontally scrollable if long.
-     * **Directory Subtitle:** Folder icon + Working Directory path on laptop (`C:\Users\hp\Downloads\...`).
+     * **Directory Subtitle:** Folder icon + Working Directory path on laptop (`C:\Users\demo\workspace\...`).
      * **Split Action Footer:**
        * Red `[Deny]` button (40% width).
        * Green `[Allow (Biometric)]` button with fingerprint icon (60% width).
@@ -122,7 +124,7 @@ Displays all real-time permission requests arriving from Antigravity agents runn
 │  ┌──────────────────────────────────────────────────┐  │
 │  │ npm run build && git commit -m "update"          │  │ ◄── Dark Monospace Block
 │  └──────────────────────────────────────────────────┘  │
-│  📂 Directory: C:\Users\hp\project\web                 │
+│  📂 Directory: C:\Users\demo\project\web               │
 │                                                        │
 │  ┌───────────────┐  ┌───────────────────────────────┐  │
 │  │   Deny ✕      │  │    Allow (Fingerprint) 👆     │  │ ◄── Big Touch Targets
@@ -201,14 +203,14 @@ Scrollable dashboard with 3 primary functional sections:
 1. **Relay Server Input:**
    * Text Input field with Material Outline:
      * Label: `Relay Host / Public Domain`
-     * Pre-filled value: `gintamaremotedesktop.duckdns.org:8765` or `192.168.1.13:8765`.
-     * Helper note: *"Supports local IP, DuckDNS, or cloud tunnel URL."*
+     * Example placeholder: `wss://relay.example.com` (or LAN debug host such as `192.0.2.10:8765`).
+     * Helper note: *"Supports TLS cloud relay endpoints (`wss://`)."*
 2. **Action Button:**
    * Big Electric Blue Button: `[ Save & Connect ]`.
    * Stored in `SharedPreferences` so it is permanently remembered across app reboots.
 3. **Connection Diagnostics:**
-   * Device ID: `dev_phone_01` (Fixed).
-   * Peer Target: `dev_laptop_01`.
+   * Device ID: Random per-install ID (`ph_<random>`).
+   * Peer Target: Paired laptop ID (`dev_laptop_<random>`).
    * Protocol Version: `v1.0 (XChaCha20 / E2E Sealed)`.
 
 ---

@@ -8,6 +8,8 @@
 | **Owner** | Sonu Jangir |
 | **Reading order** | 00-README → **01-PRD** → 02-system-design → 03-protocol → 04-threat-model → 05-error-handling → 06-antigravity-integration → 07-adrs → 08-test-plan → 09-implementation-plan → 10-ux-flows → 11-risks-and-open-questions |
 
+> **Implementation Note:** Initial v0.1 PRD snapshot. Implemented Phase 0–3 capabilities and safety controls are summarized in [`README.md`](README.md).
+
 Evidence labels used across this doc set: **[V-DOC]** stated in vendor documentation fetched 2026-11-13, **[V-3P]** stated by a third party (not authoritative), **[ASSUME]** an assumption we have not verified (see A-xx in doc 11), **[SPIKE-n]** unknown until spike S-n is run (see doc 06).
 
 ---
