@@ -10,6 +10,7 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,6 +21,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -30,6 +32,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 class BridgeViewModel(app: Application) : AndroidViewModel(app) {
 
     private val historyDb = BridgeHistoryDb(app)
+    private val dbExecutor = Executors.newSingleThreadExecutor()
+    private val dbDispatcher = dbExecutor.asCoroutineDispatcher()
     private val pingHttp = OkHttpClient.Builder().connectTimeout(5, TimeUnit.SECONDS).readTimeout(5, TimeUnit.SECONDS).build()
 
     private val _uiState = MutableStateFlow(BridgeUiState())
@@ -135,10 +139,33 @@ class BridgeViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    override fun onCleared() {
+        dbDispatcher.close()
+        dbExecutor.shutdown()
+        super.onCleared()
+    }
+
+    fun loadLastCrash(context: Context) {
+        viewModelScope.launch(dbDispatcher) {
+            val trace = BridgeCrashRecorder.getLastCrash(context)
+            _uiState.update { it.copy(lastCrashTrace = trace) }
+        }
+    }
+
+    fun dismissLastCrash(context: Context) {
+        viewModelScope.launch(dbDispatcher) {
+            BridgeCrashRecorder.clearLastCrash(context)
+            _uiState.update { it.copy(lastCrashTrace = null) }
+        }
+    }
+
     fun recordLocalDecision(rid: String, outcome: String) {
         if (rid.isEmpty()) return
-        historyDb.updateOutcomeByRid(rid, outcome)
-        refreshLocalHistory()
+        viewModelScope.launch(dbDispatcher) {
+            historyDb.updateOutcomeByRid(rid, outcome)
+            val rows = historyDb.queryRecent("", 50)
+            _uiState.update { it.copy(localHistory = rows) }
+        }
     }
 
     fun cycleApprovalQueue() {
@@ -151,7 +178,7 @@ class BridgeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun refreshLocalHistory(filter: String = "") {
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(dbDispatcher) {
             val rows = historyDb.queryRecent(filter, 50)
             _uiState.update { it.copy(localHistory = rows) }
         }
@@ -213,8 +240,6 @@ class BridgeViewModel(app: Application) : AndroidViewModel(app) {
 
     fun onApprovalRequest(item: ApprovalItem) {
         val ui = item.toUi()
-        historyDb.recordDecision(ui.rid, ui.tool, ui.command, ui.risk.level, "pending", ui.digest)
-        refreshLocalHistory()
         _uiState.update { st ->
             val filtered = st.approvalQueue.filterNot { it.rid == ui.rid } + ui
             st.copy(
@@ -226,12 +251,15 @@ class BridgeViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         appendLog("> Approval [${ui.rid.take(12)}] (${ui.risk.level.uppercase()}): ${ui.command}")
+        viewModelScope.launch(dbDispatcher) {
+            historyDb.recordDecision(ui.rid, ui.tool, ui.command, ui.risk.level, "pending", ui.digest)
+            val rows = historyDb.queryRecent("", 50)
+            _uiState.update { it.copy(localHistory = rows) }
+        }
     }
 
     fun onApprovalAck(rid: String, state: String) {
         val outcome = if (state == "accepted") "accepted" else "rejected_$state"
-        historyDb.updateOutcomeByRid(rid, outcome)
-        refreshLocalHistory()
         _uiState.update { st ->
             val remaining = st.approvalQueue.filterNot { it.rid == rid }
             st.copy(
@@ -242,6 +270,11 @@ class BridgeViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         appendLog("> Decision ACK [${rid.take(12)}]: $state")
+        viewModelScope.launch(dbDispatcher) {
+            historyDb.updateOutcomeByRid(rid, outcome)
+            val rows = historyDb.queryRecent("", 50)
+            _uiState.update { it.copy(localHistory = rows) }
+        }
         viewModelScope.launch {
             delay(900)
             _uiState.update { it.copy(sliderStatusText = null) }
@@ -249,8 +282,6 @@ class BridgeViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onApprovalExpired(rid: String) {
-        historyDb.updateOutcomeByRid(rid, "expired")
-        refreshLocalHistory()
         _uiState.update { st ->
             val remaining = st.approvalQueue.filterNot { it.rid == rid }
             st.copy(
@@ -261,6 +292,11 @@ class BridgeViewModel(app: Application) : AndroidViewModel(app) {
             )
         }
         appendLog("> Request ${rid.take(12)} expired & reverted locally")
+        viewModelScope.launch(dbDispatcher) {
+            historyDb.updateOutcomeByRid(rid, "expired")
+            val rows = historyDb.queryRecent("", 50)
+            _uiState.update { it.copy(localHistory = rows) }
+        }
     }
 
     fun onAppsListReceived(apps: List<AppItem>) {

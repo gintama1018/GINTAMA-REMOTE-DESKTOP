@@ -844,6 +844,7 @@ public class BridgeClient {
             String rid = payload.optString("rid", "");
 
             if ("approval.request".equals(type)) {
+                if (rid == null || rid.isEmpty()) return;
                 JSONObject body = payload.getJSONObject("body");
                 JSONObject argsObj = body.optJSONObject("args");
                 long remMs = body.optLong("remaining_ms", 120000L);

@@ -169,7 +169,8 @@ data class BridgeUiState(
         "// Bridge Remote Native Trust Core",
         "> E2EE KeyStore & WebSocket transport active"
     ),
-    val snackbarMessage: String? = null
+    val snackbarMessage: String? = null,
+    val lastCrashTrace: String? = null
 ) {
     val activeApproval: ApprovalUi?
         get() = approvalQueue.firstOrNull { it.rid == selectedApprovalRid } ?: approvalQueue.lastOrNull()

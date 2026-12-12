@@ -87,6 +87,8 @@ interface BridgeActions {
     fun removeDenyRule(id: String)
     fun revokeGrant(id: String)
     fun searchLocalHistory(query: String)
+    fun copyCrashTrace(trace: String)
+    fun dismissCrashReport()
     fun vibrate(ms: Int)
 }
 
@@ -277,19 +279,22 @@ fun buildHighlightedCommand(command: String, highlights: List<String>): Annotate
             if (token.isBlank()) continue
             val tLower = token.lowercase()
             var start = 0
-            while (start < lower.length) {
+            while (start < lower.length && start < command.length) {
                 val idx = lower.indexOf(tLower, start)
-                if (idx < 0) break
-                addStyle(
-                    SpanStyle(
-                        background = BridgeColors.RiskHighBg,
-                        color = BridgeColors.RiskHighFg,
-                        fontWeight = FontWeight.Bold
-                    ),
-                    idx,
-                    (idx + token.length).coerceAtMost(command.length)
-                )
-                start = idx + token.length
+                if (idx < 0 || idx >= command.length) break
+                val safeEnd = (idx + tLower.length).coerceIn(idx, command.length)
+                if (safeEnd > idx) {
+                    addStyle(
+                        SpanStyle(
+                            background = BridgeColors.RiskHighBg,
+                            color = BridgeColors.RiskHighFg,
+                            fontWeight = FontWeight.Bold
+                        ),
+                        idx,
+                        safeEnd
+                    )
+                }
+                start = (idx + tLower.length).coerceAtLeast(idx + 1)
             }
         }
     }

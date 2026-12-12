@@ -50,6 +50,64 @@ fun AuthorizeScreen(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
+        val crashTrace = state.lastCrashTrace
+        if (!crashTrace.isNullOrBlank()) {
+            Surface(
+                shape = RoundedCornerShape(20.dp),
+                color = BridgeColors.RiskHighBg,
+                border = BorderStroke(1.dp, BridgeColors.RiskHighFg.copy(alpha = 0.45f)),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(Icons.Rounded.Warning, null, tint = BridgeColors.RiskHighFg, modifier = Modifier.size(18.dp))
+                        Text(
+                            "Last Crash Trace Captured",
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 13.sp,
+                            color = BridgeColors.RiskHighFg
+                        )
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = BridgeColors.CardWhite,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = crashTrace,
+                            fontFamily = MonoFont,
+                            fontSize = 10.sp,
+                            lineHeight = 14.sp,
+                            color = BridgeColors.InkEspresso,
+                            maxLines = 7,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(10.dp)
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        Button(
+                            onClick = { actions.copyCrashTrace(crashTrace) },
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(containerColor = BridgeColors.RiskHighFg),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Copy Trace", fontSize = 12.sp)
+                        }
+                        OutlinedButton(
+                            onClick = { actions.dismissCrashReport() },
+                            shape = CircleShape,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text("Dismiss", fontSize = 12.sp)
+                        }
+                    }
+                }
+            }
+        }
+
         // Collapsible Workstation Security Capsule
         Surface(
             shape = RoundedCornerShape(24.dp),

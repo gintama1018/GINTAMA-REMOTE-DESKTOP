@@ -56,7 +56,7 @@ public final class CommandRiskClassifier {
 
     private static final Pattern WIN_ABS_PATH = Pattern.compile("[a-zA-Z]:\\\\[^\\s\"';|&<>)]+");
     private static final Pattern TRAVERSAL_PATH = Pattern.compile("(?:^|[\\s\"'=])\\.\\.[\\\\/]");
-    private static final Pattern SHELL_CHAIN_CHARS = Pattern.compile("[\\r\\n\\0;&|`$<>()]");
+    private static final Pattern SHELL_CHAIN_CHARS = Pattern.compile("[\\r\\n\\x00;&|`$<>()]");
     private static final Pattern INLINE_EVAL_TOKEN = Pattern.compile("^(-e|-c|/c|-command|-enc|-encodedcommand)$", Pattern.CASE_INSENSITIVE);
     private static final Pattern TWO_TOKEN_TOOLS = Pattern.compile("^(git|npm|pnpm|yarn|node|python|pip|cargo|go|dotnet|gradle|gradle\\.bat|adb)$", Pattern.CASE_INSENSITIVE);
 

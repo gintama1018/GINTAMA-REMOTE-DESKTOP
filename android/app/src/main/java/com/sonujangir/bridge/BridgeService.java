@@ -104,7 +104,7 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
         void onPolicyData(JSONObject policyData);
     }
 
-    private ServiceCallback activityCallback;
+    private volatile ServiceCallback activityCallback;
 
     public static BridgeService getInstance() {
         return instance;
@@ -332,6 +332,7 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
     @Override
     public void onCreate() {
         super.onCreate();
+        BridgeCrashRecorder.install(this);
         instance = this;
         if (pendingCallback != null) {
             this.activityCallback = pendingCallback;
@@ -571,8 +572,9 @@ public class BridgeService extends Service implements BridgeClient.BridgeEventLi
             }
         }
         NotificationHelper.showApprovalNotification(this, item);
-        if (activityCallback != null) {
-            activityCallback.onApprovalRequest(item);
+        ServiceCallback cb = this.activityCallback;
+        if (cb != null) {
+            cb.onApprovalRequest(item);
         }
     }
 

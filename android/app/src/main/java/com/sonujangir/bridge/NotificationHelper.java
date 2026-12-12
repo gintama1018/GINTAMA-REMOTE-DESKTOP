@@ -33,66 +33,76 @@ public class NotificationHelper {
     }
 
     public static void showApprovalNotification(Context context, ApprovalItem item) {
-        createNotificationChannel(context);
+        if (context == null || item == null) return;
+        try {
+            createNotificationChannel(context);
 
-        // Intent to launch MainActivity and open the Half-Screen Bottom Sheet Dialog
-        Intent contentIntent = new Intent(context, MainActivity.class);
-        contentIntent.putExtra("open_rid", item.rid);
-        contentIntent.putExtra("tool", item.tool);
-        contentIntent.putExtra("command", item.command);
-        contentIntent.putExtra("cwd", item.cwd);
-        contentIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
+            String safeRid = item.rid != null ? item.rid : "";
+            String safeTool = item.tool != null ? item.tool : "Agent Command";
+            String safeCmd = item.command != null ? item.command : "Tap to inspect & authenticate";
+            String safeCwd = item.cwd != null ? item.cwd : "";
 
-        PendingIntent contentPendingIntent = PendingIntent.getActivity(
-                context,
-                item.rid.hashCode(),
-                contentIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
+            // Intent to launch MainActivity and open the approval screen
+            Intent contentIntent = new Intent(context, MainActivity.class);
+            contentIntent.putExtra("open_rid", safeRid);
+            contentIntent.putExtra("tool", safeTool);
+            contentIntent.putExtra("command", safeCmd);
+            contentIntent.putExtra("cwd", safeCwd);
+            contentIntent.setFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP);
 
-        // Lock-screen redacted public notification (never leak command or CWD on lock screen)
-        android.app.Notification publicNotif = new NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle("Bridge Remote")
-                .setContentText("Approval required — unlock phone to inspect and decide")
-                .build();
+            PendingIntent contentPendingIntent = PendingIntent.getActivity(
+                    context,
+                    safeRid.hashCode(),
+                    contentIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
 
-        // Direct Action: Deny ONLY (Allow requires opening the app and passing BiometricPrompt)
-        Intent denyIntent = new Intent(context, ApprovalActionReceiver.class);
-        denyIntent.setAction("ACTION_DENY");
-        denyIntent.putExtra("rid", item.rid);
-        PendingIntent denyPendingIntent = PendingIntent.getBroadcast(
-                context,
-                (item.rid + "_deny").hashCode(),
-                denyIntent,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
-        );
+            // Lock-screen redacted public notification (never leak command or CWD on lock screen)
+            android.app.Notification publicNotif = new NotificationCompat.Builder(context, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setContentTitle("Bridge Remote")
+                    .setContentText("Approval required — unlock phone to inspect and decide")
+                    .build();
 
-        String riskTag = "";
-        if (item.risk != null && "high".equals(item.risk.level)) {
-            riskTag = "[HIGH RISK] ";
-        } else if (item.risk != null && "medium".equals(item.risk.level)) {
-            riskTag = "[MEDIUM RISK] ";
-        }
+            // Direct Action: Deny ONLY (Allow requires opening the app and passing BiometricPrompt)
+            Intent denyIntent = new Intent(context, ApprovalActionReceiver.class);
+            denyIntent.setAction("ACTION_DENY");
+            denyIntent.putExtra("rid", safeRid);
+            PendingIntent denyPendingIntent = PendingIntent.getBroadcast(
+                    context,
+                    (safeRid + "_deny").hashCode(),
+                    denyIntent,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE
+            );
 
-        NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
-                .setSmallIcon(android.R.drawable.ic_dialog_alert)
-                .setContentTitle(riskTag + "Permission Required: " + (item.tool != null ? item.tool : "Agent Command"))
-                .setContentText(item.command != null ? item.command : "Tap to inspect & authenticate")
-                .setStyle(new NotificationCompat.BigTextStyle()
-                        .setBigContentTitle(riskTag + "Antigravity: " + item.tool)
-                        .bigText("Command:\n" + item.command + "\n\nDir: " + item.cwd + "\n\nTap to review & approve with Biometrics."))
-                .setPriority(NotificationCompat.PRIORITY_MAX)
-                .setCategory(NotificationCompat.CATEGORY_ALARM)
-                .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-                .setPublicVersion(publicNotif)
-                .setAutoCancel(true)
-                .setContentIntent(contentPendingIntent)
-                .addAction(android.R.drawable.ic_delete, "Deny", denyPendingIntent);
+            String riskTag = "";
+            if (item.risk != null && "high".equals(item.risk.level)) {
+                riskTag = "[HIGH RISK] ";
+            } else if (item.risk != null && "medium".equals(item.risk.level)) {
+                riskTag = "[MEDIUM RISK] ";
+            }
 
-        NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
-        if (manager != null) {
-            manager.notify(item.rid.hashCode(), builder.build());
+            NotificationCompat.Builder builder = new NotificationCompat.Builder(context, CHANNEL_ID)
+                    .setSmallIcon(android.R.drawable.ic_dialog_alert)
+                    .setContentTitle(riskTag + "Permission Required: " + safeTool)
+                    .setContentText(safeCmd)
+                    .setStyle(new NotificationCompat.BigTextStyle()
+                            .setBigContentTitle(riskTag + "Antigravity: " + safeTool)
+                            .bigText("Command:\n" + safeCmd + "\n\nDir: " + safeCwd + "\n\nTap to review & approve with Biometrics."))
+                    .setPriority(NotificationCompat.PRIORITY_MAX)
+                    .setCategory(NotificationCompat.CATEGORY_ALARM)
+                    .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+                    .setPublicVersion(publicNotif)
+                    .setAutoCancel(true)
+                    .setContentIntent(contentPendingIntent)
+                    .addAction(android.R.drawable.ic_delete, "Deny", denyPendingIntent);
+
+            NotificationManager manager = (NotificationManager) context.getSystemService(Context.NOTIFICATION_SERVICE);
+            if (manager != null) {
+                manager.notify(safeRid.hashCode(), builder.build());
+            }
+        } catch (Throwable t) {
+            android.util.Log.e("NotificationHelper", "Failed posting approval notification: " + t.getMessage(), t);
         }
     }
 

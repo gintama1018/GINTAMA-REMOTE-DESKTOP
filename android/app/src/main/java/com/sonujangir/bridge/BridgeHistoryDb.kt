@@ -66,7 +66,7 @@ class BridgeHistoryDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, nul
             db.insert("approval_history", null, cv)
             // Keep most recent 250 entries cleanly bounded
             db.execSQL("DELETE FROM approval_history WHERE id NOT IN (SELECT id FROM approval_history ORDER BY ts_ms DESC LIMIT 250)")
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -76,7 +76,7 @@ class BridgeHistoryDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, nul
             val db = writableDatabase
             val cv = ContentValues().apply { put("outcome", outcome) }
             db.update("approval_history", cv, "rid = ?", arrayOf(rid))
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
     }
 
@@ -113,7 +113,7 @@ class BridgeHistoryDb(context: Context) : SQLiteOpenHelper(context, DB_NAME, nul
                     )
                 }
             }
-        } catch (_: Exception) {
+        } catch (_: Throwable) {
         }
         return out
     }

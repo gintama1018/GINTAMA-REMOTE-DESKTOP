@@ -342,15 +342,27 @@ class MainActivity : AppCompatActivity(), BridgeService.ServiceCallback {
             vm.refreshLocalHistory(query)
         }
 
+        override fun copyCrashTrace(trace: String) {
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            cm?.setPrimaryClip(ClipData.newPlainText("Bridge Crash Report", trace))
+            vm.postNotice("Crash trace copied to clipboard")
+        }
+
+        override fun dismissCrashReport() {
+            vm.dismissLastCrash(this@MainActivity)
+        }
+
         override fun vibrate(ms: Int) {
             performHaptic(ms)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        BridgeCrashRecorder.install(applicationContext)
         super.onCreate(savedInstanceState)
 
         BridgeService.setPendingCallback(this)
+        vm.loadLastCrash(this)
         requestNotificationPermissionIfNeeded()
         startBridgeService()
 
@@ -392,6 +404,7 @@ class MainActivity : AppCompatActivity(), BridgeService.ServiceCallback {
             startBridgeService()
         }
         vm.syncFromService(this)
+        vm.loadLastCrash(this)
 
         svc?.consumePendingApproval()?.let { vm.onApprovalRequest(it) }
         svc?.consumePendingSentryAlert()?.let { vm.onSentryAlert(it) }
